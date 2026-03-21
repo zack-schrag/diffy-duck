@@ -79,6 +79,27 @@ fn discover_columns(
     Ok(columns)
 }
 
+/// Discover info for a single known table (columns + key strategy).
+pub fn discover_table_info(
+    conn: &Connection,
+    db_alias: &str,
+    table_ref: &TableRef,
+) -> Result<TableInfo> {
+    let columns = discover_columns(conn, db_alias, &table_ref.schema, &table_ref.name)?;
+    let pks = discover_primary_keys(conn, db_alias)?;
+    let key_strategy = pks
+        .get(table_ref)
+        .cloned()
+        .map(KeyStrategy::PrimaryKey)
+        .unwrap_or(KeyStrategy::FullRowHash);
+    Ok(TableInfo {
+        table_ref: table_ref.clone(),
+        columns,
+        key_strategy,
+        row_count: None,
+    })
+}
+
 /// Discover primary keys for all tables in a database.
 fn discover_primary_keys(
     conn: &Connection,

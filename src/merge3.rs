@@ -5,12 +5,15 @@ use crate::types::*;
 
 /// Apply non-conflicting changes from a three-way diff onto the ancestor database.
 /// For conflicts, the strategy determines which side wins.
+/// Also handles tables not present in the ancestor (copies or two-way merges).
 pub fn merge3(
     conn: &duckdb::Connection,
     report: &Diff3Report,
     strategy: &Merge3Strategy,
 ) -> Result<Merge3Result> {
-    let has_any_changes = report.tables.iter().any(|t| t.summary.total_changes() > 0);
+    let has_any_changes = report.tables.iter().any(|t| t.summary.total_changes() > 0)
+        || !report.new_tables.is_empty()
+        || !report.dropped_tables.is_empty();
     if !has_any_changes {
         return Err(DiffError::NothingToMerge);
     }
@@ -31,6 +34,7 @@ pub fn merge3(
         let mut total_applied = 0;
         let mut total_conflicts_resolved = 0;
 
+        // Merge tables that exist in ancestor
         for table_diff3 in &report.tables {
             if table_diff3.summary.total_changes() == 0 {
                 continue;
@@ -40,6 +44,24 @@ pub fn merge3(
             total_applied += table_result.rows_inserted
                 + table_result.rows_deleted
                 + table_result.rows_updated;
+            total_conflicts_resolved += table_result.conflicts_resolved;
+            table_results.push(table_result);
+        }
+
+        // Handle tables not in ancestor
+        for new_table in &report.new_tables {
+            let table_result = merge3_new_table(conn, new_table, strategy)?;
+            total_applied += table_result.rows_inserted
+                + table_result.rows_deleted
+                + table_result.rows_updated;
+            total_conflicts_resolved += table_result.conflicts_resolved;
+            table_results.push(table_result);
+        }
+
+        // Handle dropped tables
+        for dropped in &report.dropped_tables {
+            let table_result = merge3_drop_table(conn, dropped, strategy)?;
+            total_applied += table_result.rows_deleted;
             total_conflicts_resolved += table_result.conflicts_resolved;
             table_results.push(table_result);
         }
@@ -282,6 +304,245 @@ fn build_full_row_where(row: &Row) -> String {
         .join(" AND ")
 }
 
+/// Handle a table that doesn't exist in the ancestor.
+fn merge3_new_table(
+    conn: &duckdb::Connection,
+    new_table: &NewTable,
+    strategy: &Merge3Strategy,
+) -> Result<TableMerge3Result> {
+    let ancestor_schema = quote_ident(&new_table.table.schema);
+    let ancestor_db = quote_ident(TriDatabase::ANCESTOR_ALIAS);
+
+    // Ensure the schema exists in the ancestor database
+    let create_schema_sql = format!(
+        "CREATE SCHEMA IF NOT EXISTS {ancestor_db}.{ancestor_schema}"
+    );
+    conn.execute_batch(&create_schema_sql)?;
+
+    // Build CREATE TABLE from column info
+    let col_defs: Vec<String> = new_table
+        .columns
+        .iter()
+        .map(|c| {
+            let mut def = format!("{} {}", quote_ident(&c.name), c.data_type);
+            if !c.is_nullable {
+                def.push_str(" NOT NULL");
+            }
+            def
+        })
+        .collect();
+
+    let pk_clause = match &new_table.key_strategy {
+        KeyStrategy::PrimaryKey(cols) => {
+            let pk_cols = cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            format!(", PRIMARY KEY ({pk_cols})")
+        }
+        _ => String::new(),
+    };
+
+    let ancestor_table = new_table.table.qualified(TriDatabase::ANCESTOR_ALIAS);
+    let create_sql = format!(
+        "CREATE TABLE {ancestor_table} ({}{})",
+        col_defs.join(", "),
+        pk_clause,
+    );
+    conn.execute_batch(&create_sql)?;
+
+    let col_list = new_table
+        .columns
+        .iter()
+        .map(|c| quote_ident(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    match new_table.source {
+        NewTableSource::OnlyA => {
+            let source_table = new_table.table.qualified(TriDatabase::A_ALIAS);
+            let sql = format!(
+                "INSERT INTO {ancestor_table} ({col_list}) SELECT {col_list} FROM {source_table}"
+            );
+            let count = conn.execute_batch(&sql).map(|_| {
+                conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {ancestor_table}"),
+                    [],
+                    |r| r.get::<_, u64>(0),
+                )
+                .unwrap_or(0)
+            })?;
+            Ok(TableMerge3Result {
+                table: new_table.table.clone(),
+                rows_inserted: count as usize,
+                rows_deleted: 0,
+                rows_updated: 0,
+                conflicts_resolved: 0,
+            })
+        }
+        NewTableSource::OnlyB => {
+            let source_table = new_table.table.qualified(TriDatabase::B_ALIAS);
+            let sql = format!(
+                "INSERT INTO {ancestor_table} ({col_list}) SELECT {col_list} FROM {source_table}"
+            );
+            let count = conn.execute_batch(&sql).map(|_| {
+                conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {ancestor_table}"),
+                    [],
+                    |r| r.get::<_, u64>(0),
+                )
+                .unwrap_or(0)
+            })?;
+            Ok(TableMerge3Result {
+                table: new_table.table.clone(),
+                rows_inserted: count as usize,
+                rows_deleted: 0,
+                rows_updated: 0,
+                conflicts_resolved: 0,
+            })
+        }
+        NewTableSource::BothAB => {
+            // Copy all of A's data first
+            let a_table = new_table.table.qualified(TriDatabase::A_ALIAS);
+            let sql = format!(
+                "INSERT INTO {ancestor_table} ({col_list}) SELECT {col_list} FROM {a_table}"
+            );
+            conn.execute_batch(&sql)?;
+            let a_count: u64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM {ancestor_table}"),
+                [],
+                |r| r.get(0),
+            )?;
+
+            // Now apply B's additions (rows in B but not in A)
+            let mut rows_inserted = a_count as usize;
+            let mut conflicts_resolved = 0;
+
+            if let Some(ref diff) = new_table.diff {
+                // diff is A vs B: "added" = in B but not A, "removed" = in A but not B
+                // "modified" = same key, different values (conflicts)
+                let key_cols = new_table.key_strategy.key_columns();
+                let b_table = new_table.table.qualified(TriDatabase::B_ALIAS);
+
+                // Insert rows only in B
+                for row in &diff.added {
+                    if let Some(key_cols) = key_cols {
+                        let where_clause = build_key_where(key_cols, row);
+                        let sql = format!(
+                            "INSERT INTO {ancestor_table} ({col_list}) SELECT {col_list} FROM {b_table} WHERE {where_clause}"
+                        );
+                        conn.execute_batch(&sql)?;
+                    } else {
+                        let cols = row.keys().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
+                        let vals = row.values().map(value_to_sql).collect::<Vec<_>>().join(", ");
+                        let sql = format!("INSERT INTO {ancestor_table} ({cols}) VALUES ({vals})");
+                        conn.execute_batch(&sql)?;
+                    }
+                    rows_inserted += 1;
+                }
+
+                // Handle modifications (conflicts: same key, different values)
+                if let Some(key_cols) = key_cols {
+                    for modified_row in &diff.modified {
+                        // This is a conflict — same key exists in both with different values
+                        conflicts_resolved += 1;
+                        match strategy {
+                            Merge3Strategy::AcceptA => {
+                                // Already have A's data, nothing to do
+                            }
+                            Merge3Strategy::AcceptB => {
+                                let set_clause = modified_row
+                                    .changes
+                                    .iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{} = {}",
+                                            quote_ident(&c.column),
+                                            value_to_sql(&c.other_value)
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let where_clause = build_key_where(key_cols, &modified_row.key);
+                                let sql = format!(
+                                    "UPDATE {ancestor_table} SET {set_clause} WHERE {where_clause}"
+                                );
+                                conn.execute_batch(&sql)?;
+                            }
+                            Merge3Strategy::FailOnConflict => unreachable!(),
+                        }
+                    }
+                }
+            }
+
+            Ok(TableMerge3Result {
+                table: new_table.table.clone(),
+                rows_inserted,
+                rows_deleted: 0,
+                rows_updated: 0,
+                conflicts_resolved,
+            })
+        }
+    }
+}
+
+/// Handle a table that was dropped by one or both sides.
+fn merge3_drop_table(
+    conn: &duckdb::Connection,
+    dropped: &DroppedTable,
+    strategy: &Merge3Strategy,
+) -> Result<TableMerge3Result> {
+    let ancestor_table = dropped.table.qualified(TriDatabase::ANCESTOR_ALIAS);
+
+    if dropped.is_conflict {
+        // One side dropped, other modified — conflict
+        let conflicts_resolved = 1;
+        match strategy {
+            Merge3Strategy::AcceptA => {
+                match dropped.dropped_by {
+                    DroppedBy::OnlyA => {
+                        // A dropped it — drop from ancestor
+                        conn.execute_batch(&format!("DROP TABLE {ancestor_table}"))?;
+                    }
+                    DroppedBy::OnlyB => {
+                        // B dropped but A modified — keep A's version (already in ancestor via row-level merge)
+                        // Nothing to do, the table stays
+                    }
+                    DroppedBy::Both => unreachable!(),
+                }
+            }
+            Merge3Strategy::AcceptB => {
+                match dropped.dropped_by {
+                    DroppedBy::OnlyB => {
+                        // B dropped it — drop from ancestor
+                        conn.execute_batch(&format!("DROP TABLE {ancestor_table}"))?;
+                    }
+                    DroppedBy::OnlyA => {
+                        // A dropped but B modified — keep B's version (already in ancestor via row-level merge)
+                        // Nothing to do, the table stays
+                    }
+                    DroppedBy::Both => unreachable!(),
+                }
+            }
+            Merge3Strategy::FailOnConflict => unreachable!(),
+        }
+        Ok(TableMerge3Result {
+            table: dropped.table.clone(),
+            rows_inserted: 0,
+            rows_deleted: 0,
+            rows_updated: 0,
+            conflicts_resolved,
+        })
+    } else {
+        // No conflict — safe to drop
+        conn.execute_batch(&format!("DROP TABLE {ancestor_table}"))?;
+        Ok(TableMerge3Result {
+            table: dropped.table.clone(),
+            rows_inserted: 0,
+            rows_deleted: 0,
+            rows_updated: 0,
+            conflicts_resolved: 0,
+        })
+    }
+}
+
 fn collect_conflict_details(report: &Diff3Report) -> Vec<String> {
     let mut details = Vec::new();
     for table in &report.tables {
@@ -296,6 +557,29 @@ fn collect_conflict_details(report: &Diff3Report) -> Vec<String> {
             if is_conflict {
                 details.push(format!("Conflict in table {}", table.table));
             }
+        }
+    }
+    for nt in &report.new_tables {
+        if let Some(ref diff) = nt.diff {
+            if diff.summary.modified_count > 0 {
+                details.push(format!(
+                    "Conflict in new table {} ({} rows differ between A and B)",
+                    nt.table, diff.summary.modified_count
+                ));
+            }
+        }
+    }
+    for dt in &report.dropped_tables {
+        if dt.is_conflict {
+            let dropper = match dt.dropped_by {
+                DroppedBy::OnlyA => "A",
+                DroppedBy::OnlyB => "B",
+                DroppedBy::Both => "both",
+            };
+            details.push(format!(
+                "Conflict: table {} dropped by {} but modified by the other side",
+                dt.table, dropper
+            ));
         }
     }
     details

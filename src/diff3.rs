@@ -9,6 +9,7 @@ use crate::types::*;
 ///
 /// Runs diff(ancestor, a) and diff(ancestor, b), then correlates the results
 /// to classify each change as OnlyA, OnlyB, BothSame, or Conflict.
+/// Also handles tables not present in the ancestor.
 pub fn diff3(tri: &TriDatabase, options: &DiffOptions) -> Result<Diff3Report> {
     let conn = tri.conn();
 
@@ -25,11 +26,116 @@ pub fn diff3(tri: &TriDatabase, options: &DiffOptions) -> Result<Diff3Report> {
         options,
     )?;
 
-    correlate_diffs(&diff_a, &diff_b)
+    // Discover tables not in ancestor
+    let a_new: HashSet<&TableRef> = diff_a.other_only_tables.iter().collect();
+    let b_new: HashSet<&TableRef> = diff_b.other_only_tables.iter().collect();
+
+    let mut new_tables = Vec::new();
+
+    // Tables only in A (not in ancestor, not in B)
+    for table_ref in &a_new {
+        if !b_new.contains(table_ref) {
+            let info = crate::schema::discover_table_info(conn, TriDatabase::A_ALIAS, table_ref)?;
+            new_tables.push(NewTable {
+                table: (*table_ref).clone(),
+                source: NewTableSource::OnlyA,
+                diff: None,
+                columns: info.columns,
+                key_strategy: info.key_strategy,
+            });
+        }
+    }
+
+    // Tables only in B (not in ancestor, not in A)
+    for table_ref in &b_new {
+        if !a_new.contains(table_ref) {
+            let info = crate::schema::discover_table_info(conn, TriDatabase::B_ALIAS, table_ref)?;
+            new_tables.push(NewTable {
+                table: (*table_ref).clone(),
+                source: NewTableSource::OnlyB,
+                diff: None,
+                columns: info.columns,
+                key_strategy: info.key_strategy,
+            });
+        }
+    }
+
+    // Tables in both A and B but not ancestor — run two-way diff(A, B)
+    for table_ref in &a_new {
+        if b_new.contains(table_ref) {
+            let diff_ab = diff::diff_with_aliases(
+                conn,
+                TriDatabase::A_ALIAS,
+                TriDatabase::B_ALIAS,
+                options,
+            )?;
+            // Find the specific table diff
+            let table_diff = diff_ab.tables.iter().find(|t| &t.table == *table_ref).cloned();
+            let info = crate::schema::discover_table_info(conn, TriDatabase::A_ALIAS, table_ref)?;
+            new_tables.push(NewTable {
+                table: (*table_ref).clone(),
+                source: NewTableSource::BothAB,
+                diff: table_diff,
+                columns: info.columns,
+                key_strategy: info.key_strategy,
+            });
+        }
+    }
+
+    // Discover tables dropped from ancestor
+    // diff_a.base_only_tables = in ancestor but not A (A dropped them)
+    // diff_b.base_only_tables = in ancestor but not B (B dropped them)
+    let a_dropped: HashSet<&TableRef> = diff_a.base_only_tables.iter().collect();
+    let b_dropped: HashSet<&TableRef> = diff_b.base_only_tables.iter().collect();
+
+    let mut dropped_tables = Vec::new();
+
+    for table_ref in &a_dropped {
+        if b_dropped.contains(table_ref) {
+            // Both sides dropped it — no conflict
+            dropped_tables.push(DroppedTable {
+                table: (*table_ref).clone(),
+                dropped_by: DroppedBy::Both,
+                is_conflict: false,
+                modifications: None,
+            });
+        } else {
+            // A dropped, B still has it — check if B modified any rows
+            let b_diff = diff_b.tables.iter().find(|t| &t.table == *table_ref);
+            let has_changes = b_diff.map_or(false, |d| d.summary.total_changes() > 0);
+            dropped_tables.push(DroppedTable {
+                table: (*table_ref).clone(),
+                dropped_by: DroppedBy::OnlyA,
+                is_conflict: has_changes,
+                modifications: if has_changes { b_diff.cloned() } else { None },
+            });
+        }
+    }
+
+    for table_ref in &b_dropped {
+        if !a_dropped.contains(table_ref) {
+            // B dropped, A still has it — check if A modified any rows
+            let a_diff = diff_a.tables.iter().find(|t| &t.table == *table_ref);
+            let has_changes = a_diff.map_or(false, |d| d.summary.total_changes() > 0);
+            dropped_tables.push(DroppedTable {
+                table: (*table_ref).clone(),
+                dropped_by: DroppedBy::OnlyB,
+                is_conflict: has_changes,
+                modifications: if has_changes { a_diff.cloned() } else { None },
+            });
+        }
+    }
+
+    correlate_diffs(&diff_a, &diff_b, new_tables, dropped_tables)
 }
 
 /// Correlate two two-way diffs into a three-way diff report.
-fn correlate_diffs(diff_a: &DiffReport, diff_b: &DiffReport) -> Result<Diff3Report> {
+fn correlate_diffs(
+    diff_a: &DiffReport,
+    diff_b: &DiffReport,
+    new_tables: Vec<NewTable>,
+    dropped_tables: Vec<DroppedTable>,
+) -> Result<Diff3Report> {
     // Build lookup maps for table diffs by TableRef
     let a_by_table: HashMap<&TableRef, &TableDiff> =
         diff_a.tables.iter().map(|t| (&t.table, t)).collect();
@@ -63,29 +169,67 @@ fn correlate_diffs(diff_a: &DiffReport, diff_b: &DiffReport) -> Result<Diff3Repo
         table_diffs.push(table_diff3);
     }
 
+    // Count conflicts from new tables (BothAB with diffs)
+    for nt in &new_tables {
+        if let Some(ref td) = nt.diff {
+            total_conflicts += td.summary.modified_count; // same-key different values = conflicts
+            total_non_conflicting += td.summary.added_count + td.summary.removed_count;
+        }
+    }
+
+    // Count conflicts from dropped tables
+    let drop_conflicts = dropped_tables.iter().filter(|dt| dt.is_conflict).count();
+    total_conflicts += drop_conflicts;
+    let non_conflict_drops = dropped_tables.len() - drop_conflicts;
+    total_non_conflicting += non_conflict_drops;
+
     let tables_with_changes = table_diffs
         .iter()
         .filter(|t| t.summary.total_changes() > 0)
         .count();
 
-    // Tables only in ancestor (removed by both or one side)
-    // Combine exclusive tables from both diffs
-    let a_only_set: HashSet<&TableRef> = diff_a.other_only_tables.iter().collect();
-    let b_only_set: HashSet<&TableRef> = diff_b.other_only_tables.iter().collect();
+    // a_only/b_only now only contains tables that are truly exclusive (not in new_tables)
+    let new_table_refs: HashSet<&TableRef> = new_tables.iter().map(|nt| &nt.table).collect();
+    let a_only: Vec<TableRef> = diff_a
+        .other_only_tables
+        .iter()
+        .filter(|t| !new_table_refs.contains(t))
+        .cloned()
+        .collect();
+    let b_only: Vec<TableRef> = diff_b
+        .other_only_tables
+        .iter()
+        .filter(|t| !new_table_refs.contains(t))
+        .cloned()
+        .collect();
 
-    let tables_compared = table_diffs.len();
+    // ancestor_only: tables in ancestor dropped by BOTH sides (not just one)
+    let dropped_refs: HashSet<&TableRef> = dropped_tables.iter().map(|dt| &dt.table).collect();
+    let ancestor_only: Vec<TableRef> = diff_a
+        .base_only_tables
+        .iter()
+        .chain(diff_b.base_only_tables.iter())
+        .filter(|t| !dropped_refs.contains(t))
+        .cloned()
+        .collect();
+
+    let new_table_count = new_tables.len();
+    let dropped_count = dropped_tables.len();
+    let tables_compared = table_diffs.len() + new_table_count + dropped_count;
 
     Ok(Diff3Report {
         ancestor_path: String::new(),
         a_path: String::new(),
         b_path: String::new(),
         tables: table_diffs,
-        ancestor_only_tables: diff_a.base_only_tables.clone(),
-        a_only_tables: a_only_set.iter().map(|t| (*t).clone()).collect(),
-        b_only_tables: b_only_set.iter().map(|t| (*t).clone()).collect(),
+        new_tables,
+        dropped_tables,
+        ancestor_only_tables: ancestor_only,
+        a_only_tables: a_only,
+        b_only_tables: b_only,
         summary: Diff3Summary {
             tables_compared,
-            tables_with_changes,
+            tables_with_changes: tables_with_changes + new_table_count + dropped_count,
             total_conflicts,
             total_non_conflicting,
         },

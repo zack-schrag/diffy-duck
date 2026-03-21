@@ -2593,3 +2593,248 @@ fn merge3_mixed_operations() {
     let v5: String = conn.query_row("SELECT val FROM t WHERE id = 5", [], |r| r.get(0)).unwrap();
     assert_eq!(v5, "b_added");
 }
+
+// ============================================================
+// THREE-WAY MERGE: NEW TABLE HANDLING
+// ============================================================
+
+#[test]
+fn merge3_table_only_in_a() {
+    let ancestor = create_db("m3_newt_a_anc",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    let a = create_db("m3_newt_a_a",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE a_table (id INTEGER PRIMARY KEY, name VARCHAR);
+         INSERT INTO a_table VALUES (1, 'from_a');
+         INSERT INTO a_table VALUES (2, 'also_a');");
+    let b = create_db("m3_newt_a_b",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    let target = create_db("m3_newt_a_target",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied >= 2);
+
+    let conn = Connection::open(&target).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM a_table", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+    let name: String = conn.query_row("SELECT name FROM a_table WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(name, "from_a");
+}
+
+#[test]
+fn merge3_table_only_in_b() {
+    let ancestor = create_db("m3_newt_b_anc",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    let a = create_db("m3_newt_b_a",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    let b = create_db("m3_newt_b_b",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE b_table (id INTEGER PRIMARY KEY, label VARCHAR);
+         INSERT INTO b_table VALUES (1, 'from_b');");
+    let target = create_db("m3_newt_b_target",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied >= 1);
+
+    let conn = Connection::open(&target).unwrap();
+    let label: String = conn.query_row("SELECT label FROM b_table WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(label, "from_b");
+}
+
+#[test]
+fn merge3_table_in_both_not_ancestor_no_conflict() {
+    let ancestor = create_db("m3_newt_ab_anc", "SELECT 1;");
+    let a = create_db("m3_newt_ab_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'same');
+         INSERT INTO t VALUES (2, 'only_a');");
+    let b = create_db("m3_newt_ab_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'same');
+         INSERT INTO t VALUES (3, 'only_b');");
+    let target = create_db("m3_newt_ab_target", "SELECT 1;");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied >= 3);
+
+    let conn = Connection::open(&target).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 3); // rows 1, 2, 3
+}
+
+#[test]
+fn merge3_table_in_both_not_ancestor_with_conflict_accept_b() {
+    let ancestor = create_db("m3_newt_conf_anc", "SELECT 1;");
+    let a = create_db("m3_newt_conf_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a_version');");
+    let b = create_db("m3_newt_conf_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'b_version');");
+    let target = create_db("m3_newt_conf_target", "SELECT 1;");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptB).unwrap();
+    assert_eq!(result.conflicts_resolved, 1);
+
+    let conn = Connection::open(&target).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "b_version");
+}
+
+#[test]
+fn merge3_new_tables_from_both_sides() {
+    let ancestor = create_db("m3_newt_both_anc",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY);
+         INSERT INTO shared VALUES (1);");
+    let a = create_db("m3_newt_both_a",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY);
+         INSERT INTO shared VALUES (1);
+         CREATE TABLE from_a (id INTEGER PRIMARY KEY, data VARCHAR);
+         INSERT INTO from_a VALUES (1, 'a_data');");
+    let b = create_db("m3_newt_both_b",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY);
+         INSERT INTO shared VALUES (1);
+         CREATE TABLE from_b (id INTEGER PRIMARY KEY, data VARCHAR);
+         INSERT INTO from_b VALUES (1, 'b_data');");
+    let target = create_db("m3_newt_both_target",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY);
+         INSERT INTO shared VALUES (1);");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied >= 2);
+
+    let conn = Connection::open(&target).unwrap();
+    let a_data: String = conn.query_row("SELECT data FROM from_a WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(a_data, "a_data");
+    let b_data: String = conn.query_row("SELECT data FROM from_b WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(b_data, "b_data");
+}
+
+// ============================================================
+// THREE-WAY MERGE: DROPPED TABLE HANDLING
+// ============================================================
+
+#[test]
+fn merge3_table_dropped_by_both() {
+    let ancestor = create_db("m3_drop_both_anc",
+        "CREATE TABLE keep_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO keep_me VALUES (1, 'x');
+         CREATE TABLE drop_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO drop_me VALUES (1, 'gone');");
+    let a = create_db("m3_drop_both_a",
+        "CREATE TABLE keep_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO keep_me VALUES (1, 'x');");
+    let b = create_db("m3_drop_both_b",
+        "CREATE TABLE keep_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO keep_me VALUES (1, 'x');");
+    let target = create_db("m3_drop_both_target",
+        "CREATE TABLE keep_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO keep_me VALUES (1, 'x');
+         CREATE TABLE drop_me (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO drop_me VALUES (1, 'gone');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+
+    let conn = Connection::open(&target).unwrap();
+    // keep_me should still exist
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM keep_me", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    // drop_me should be gone
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM duckdb_tables() WHERE table_name = 'drop_me'",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(!exists);
+}
+
+#[test]
+fn merge3_table_dropped_by_a_no_b_changes() {
+    let ancestor = create_db("m3_drop_a_anc",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE dropped (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO dropped VALUES (1, 'y');");
+    let a = create_db("m3_drop_a_a",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    // A dropped 'dropped' table
+    let b = create_db("m3_drop_a_b",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE dropped (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO dropped VALUES (1, 'y');");
+    // B kept it unchanged
+    let target = create_db("m3_drop_a_target",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE dropped (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO dropped VALUES (1, 'y');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+
+    let conn = Connection::open(&target).unwrap();
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM duckdb_tables() WHERE table_name = 'dropped'",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(!exists, "Table 'dropped' should have been removed");
+}
+
+#[test]
+fn merge3_table_dropped_by_b_but_a_modified_conflict() {
+    let ancestor = create_db("m3_drop_conf_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("m3_drop_conf_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a_modified');");
+    // A modified a row
+    let b = create_db("m3_drop_conf_b", "SELECT 1;");
+    // B dropped the table
+
+    let target = create_db("m3_drop_conf_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+
+    // Should fail with conflict
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict);
+    assert!(result.is_err());
+
+    // Accept A should keep the table with A's modifications
+    let target2 = create_db("m3_drop_conf_target2",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let result = merge3(&db_config(&target2), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptA).unwrap();
+    assert!(result.conflicts_resolved >= 1);
+
+    let conn = Connection::open(&target2).unwrap();
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM duckdb_tables() WHERE table_name = 't'",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(exists, "Table should be kept (A's version wins)");
+
+    // Accept B should drop the table
+    let target3 = create_db("m3_drop_conf_target3",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let result = merge3(&db_config(&target3), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptB).unwrap();
+    assert!(result.conflicts_resolved >= 1);
+
+    let conn3 = Connection::open(&target3).unwrap();
+    let exists3: bool = conn3.query_row(
+        "SELECT COUNT(*) > 0 FROM duckdb_tables() WHERE table_name = 't'",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(!exists3, "Table should be dropped (B's version wins)");
+}

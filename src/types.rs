@@ -260,6 +260,51 @@ impl TableDiff3Summary {
     }
 }
 
+/// A table that doesn't exist in the ancestor and needs to be created during merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTable {
+    pub table: TableRef,
+    /// Which side(s) have this table.
+    pub source: NewTableSource,
+    /// If both sides have the table: the two-way diff between A and B.
+    /// Used to detect conflicts when both sides created the same table with different rows.
+    pub diff: Option<TableDiff>,
+    /// Column definitions for creating the table.
+    pub columns: Vec<ColumnInfo>,
+    pub key_strategy: KeyStrategy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NewTableSource {
+    /// Table only exists in A — copy it wholesale.
+    OnlyA,
+    /// Table only exists in B — copy it wholesale.
+    OnlyB,
+    /// Table exists in both A and B but not ancestor — needs two-way merge.
+    BothAB,
+}
+
+/// A table in the ancestor that was dropped by one or both sides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DroppedTable {
+    pub table: TableRef,
+    pub dropped_by: DroppedBy,
+    /// True if this is a conflict (one side dropped, the other modified rows).
+    pub is_conflict: bool,
+    /// The diff from the side that modified (if conflict).
+    pub modifications: Option<TableDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DroppedBy {
+    /// Both sides dropped the table.
+    Both,
+    /// Only A dropped it.
+    OnlyA,
+    /// Only B dropped it.
+    OnlyB,
+}
+
 /// Full three-way diff report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diff3Report {
@@ -267,6 +312,10 @@ pub struct Diff3Report {
     pub a_path: String,
     pub b_path: String,
     pub tables: Vec<TableDiff3>,
+    /// Tables not in ancestor that need to be created during merge.
+    pub new_tables: Vec<NewTable>,
+    /// Tables in ancestor that were dropped by one or both sides.
+    pub dropped_tables: Vec<DroppedTable>,
     pub ancestor_only_tables: Vec<TableRef>,
     pub a_only_tables: Vec<TableRef>,
     pub b_only_tables: Vec<TableRef>,

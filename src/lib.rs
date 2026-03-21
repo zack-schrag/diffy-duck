@@ -1,7 +1,9 @@
 pub mod connection;
 pub mod diff;
+pub mod diff3;
 pub mod error;
 pub mod merge;
+pub mod merge3;
 pub mod output;
 pub mod schema;
 pub mod types;
@@ -36,6 +38,41 @@ pub fn merge(
     let options = DiffOptions::default();
     let report = diff::diff(&dual, &options)?;
     merge::merge(&dual, &report, strategy)
+}
+
+/// Compute a three-way diff between an ancestor and two diverged databases.
+pub fn diff3(
+    ancestor: &DatabaseConfig,
+    a: &DatabaseConfig,
+    b: &DatabaseConfig,
+    options: &DiffOptions,
+) -> Result<Diff3Report> {
+    let tri = connection::TriDatabase::open_read_only(ancestor, a, b)?;
+    let mut report = diff3::diff3(&tri, options)?;
+    report.ancestor_path = ancestor.path.clone();
+    report.a_path = a.path.clone();
+    report.b_path = b.path.clone();
+    Ok(report)
+}
+
+/// Three-way merge: apply non-conflicting changes from both sides onto ancestor.
+///
+/// Opens ancestor read-write. For conflicts, the strategy decides which side wins.
+pub fn merge3(
+    ancestor: &DatabaseConfig,
+    a: &DatabaseConfig,
+    b: &DatabaseConfig,
+    strategy: &Merge3Strategy,
+) -> Result<Merge3Result> {
+    let tri = connection::TriDatabase::open(ancestor, a, b, false)?;
+    let options = DiffOptions::default();
+    let report = diff3::diff3(&tri, &options)?;
+    // Fill in paths for error messages
+    let mut report = report;
+    report.ancestor_path = ancestor.path.clone();
+    report.a_path = a.path.clone();
+    report.b_path = b.path.clone();
+    merge3::merge3(tri.conn(), &report, strategy)
 }
 
 /// Inspect the schema of a single database.

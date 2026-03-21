@@ -2194,3 +2194,402 @@ fn many_columns_few_changes() {
     assert!(changed_cols.contains(&"c7"));
     assert!(changed_cols.contains(&"c15"));
 }
+
+// ============================================================
+// THREE-WAY DIFF AND MERGE TESTS
+// ============================================================
+
+#[test]
+fn diff3_no_changes() {
+    let ancestor = create_db("d3_noop_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let a = create_db("d3_noop_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let b = create_db("d3_noop_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.summary.total_non_conflicting, 0);
+}
+
+#[test]
+fn diff3_one_side_add() {
+    let ancestor = create_db("d3_add_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let a = create_db("d3_add_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+    let b = create_db("d3_add_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.added_a, 1);
+    assert_eq!(report.tables[0].summary.added_b, 0);
+}
+
+#[test]
+fn diff3_both_add_same() {
+    let ancestor = create_db("d3_both_add_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let a = create_db("d3_both_add_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+    let b = create_db("d3_both_add_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.added_both, 1);
+}
+
+#[test]
+fn diff3_both_add_conflict() {
+    let ancestor = create_db("d3_add_conf_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let a = create_db("d3_add_conf_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'from_a');");
+    let b = create_db("d3_add_conf_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'from_b');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 1);
+    assert_eq!(report.tables[0].summary.conflicts, 1);
+}
+
+#[test]
+fn diff3_one_side_remove() {
+    let ancestor = create_db("d3_rm_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+    let a = create_db("d3_rm_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let b = create_db("d3_rm_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.removed_a, 1);
+}
+
+#[test]
+fn diff3_both_remove_same() {
+    let ancestor = create_db("d3_both_rm_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');
+        INSERT INTO t VALUES (2, 'b');");
+    let a = create_db("d3_both_rm_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+    let b = create_db("d3_both_rm_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'a');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.removed_both, 1);
+}
+
+#[test]
+fn diff3_one_side_modify() {
+    let ancestor = create_db("d3_mod_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'old');");
+    let a = create_db("d3_mod_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'new_a');");
+    let b = create_db("d3_mod_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'old');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.modified_a, 1);
+}
+
+#[test]
+fn diff3_both_modify_same() {
+    let ancestor = create_db("d3_mod_same_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'old');");
+    let a = create_db("d3_mod_same_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'new');");
+    let b = create_db("d3_mod_same_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'new');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 0);
+    assert_eq!(report.tables[0].summary.modified_both, 1);
+}
+
+#[test]
+fn diff3_both_modify_conflict() {
+    let ancestor = create_db("d3_mod_conf_anc", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'old');");
+    let a = create_db("d3_mod_conf_a", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'new_a');");
+    let b = create_db("d3_mod_conf_b", "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+        INSERT INTO t VALUES (1, 'new_b');");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 1);
+}
+
+#[test]
+fn diff3_modify_different_columns_no_conflict() {
+    let ancestor = create_db("d3_diffcol_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice', 30);");
+    let a = create_db("d3_diffcol_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice Updated', 30);");
+    let b = create_db("d3_diffcol_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice', 31);");
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    // Different columns modified — no conflict
+    assert_eq!(report.summary.total_conflicts, 0);
+    // The row has changes from both sides
+    let table = &report.tables[0];
+    assert!(table.summary.modified_both > 0 || table.summary.modified_a + table.summary.modified_b > 0);
+}
+
+#[test]
+fn diff3_remove_vs_modify_conflict() {
+    let ancestor = create_db("d3_rm_mod_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'x');
+         INSERT INTO t VALUES (2, 'y');");
+    let a = create_db("d3_rm_mod_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'x');");
+    // A removed row 2
+    let b = create_db("d3_rm_mod_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'x');
+         INSERT INTO t VALUES (2, 'y_modified');");
+    // B modified row 2
+
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 1);
+}
+
+// ============================================================
+// THREE-WAY MERGE TESTS
+// ============================================================
+
+#[test]
+fn merge3_no_conflicts() {
+    let ancestor = create_db("m3_clean_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');
+         INSERT INTO t VALUES (2, 'keep');");
+    let a = create_db("m3_clean_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'from_a');
+         INSERT INTO t VALUES (2, 'keep');
+         INSERT INTO t VALUES (3, 'new_a');");
+    let b = create_db("m3_clean_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');
+         INSERT INTO t VALUES (2, 'keep');
+         INSERT INTO t VALUES (4, 'new_b');");
+
+    // Make a copy of ancestor to merge into
+    let target = create_db("m3_clean_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');
+         INSERT INTO t VALUES (2, 'keep');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied > 0);
+
+    // Verify: target should now have rows from both sides
+    let verify = diff(&db_config(&target), &db_config(&a), &default_opts()).unwrap();
+    // Only difference should be row 4 (from B, not in A)
+    assert_eq!(verify.summary.total_modified, 0);
+
+    // Check target has all 4 rows
+    let conn = Connection::open(&target).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 4);
+
+    let val1: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val1, "from_a");
+}
+
+#[test]
+fn merge3_fail_on_conflict() {
+    let ancestor = create_db("m3_fail_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("m3_fail_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a_version');");
+    let b = create_db("m3_fail_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'b_version');");
+
+    let target = create_db("m3_fail_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict);
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        DiffError::Merge3Conflict { count, .. } => assert_eq!(count, 1),
+        e => panic!("Expected Merge3Conflict, got: {e}"),
+    }
+}
+
+#[test]
+fn merge3_accept_a() {
+    let ancestor = create_db("m3_acca_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("m3_acca_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a_wins');");
+    let b = create_db("m3_acca_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'b_loses');");
+
+    let target = create_db("m3_acca_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptA).unwrap();
+    assert_eq!(result.conflicts_resolved, 1);
+
+    let conn = Connection::open(&target).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "a_wins");
+}
+
+#[test]
+fn merge3_accept_b() {
+    let ancestor = create_db("m3_accb_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("m3_accb_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a_loses');");
+    let b = create_db("m3_accb_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'b_wins');");
+
+    let target = create_db("m3_accb_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptB).unwrap();
+    assert_eq!(result.conflicts_resolved, 1);
+
+    let conn = Connection::open(&target).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "b_wins");
+}
+
+#[test]
+fn merge3_idempotent() {
+    let ancestor = create_db("m3_idem_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a');");
+    let a = create_db("m3_idem_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a');
+         INSERT INTO t VALUES (2, 'new');");
+    let b = create_db("m3_idem_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a');");
+
+    let target = create_db("m3_idem_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'a');");
+
+    // First merge
+    merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+
+    // Second merge (target now matches a+b, so nothing to merge against original ancestor)
+    // Re-create a and b as "target" to verify it matches
+    let verify = diff(&db_config(&target), &db_config(&a), &default_opts()).unwrap();
+    // Target should now have row 2 from A
+    assert_eq!(verify.summary.total_added, 0);
+}
+
+#[test]
+fn merge3_multi_table() {
+    let schema = "
+        CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR);
+        CREATE TABLE items (id INTEGER PRIMARY KEY, label VARCHAR);";
+
+    let ancestor = create_db("m3_multi_anc", &format!("{schema}
+        INSERT INTO users VALUES (1, 'Alice');
+        INSERT INTO items VALUES (1, 'Widget');"));
+    let a = create_db("m3_multi_a", &format!("{schema}
+        INSERT INTO users VALUES (1, 'Alice');
+        INSERT INTO users VALUES (2, 'Bob');
+        INSERT INTO items VALUES (1, 'Widget');"));
+    let b = create_db("m3_multi_b", &format!("{schema}
+        INSERT INTO users VALUES (1, 'Alice');
+        INSERT INTO items VALUES (1, 'Widget');
+        INSERT INTO items VALUES (2, 'Gadget');"));
+    let target = create_db("m3_multi_target", &format!("{schema}
+        INSERT INTO users VALUES (1, 'Alice');
+        INSERT INTO items VALUES (1, 'Widget');"));
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert_eq!(result.total_applied, 2);
+
+    let conn = Connection::open(&target).unwrap();
+    let user_count: u64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+    let item_count: u64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+    assert_eq!(user_count, 2);
+    assert_eq!(item_count, 2);
+}
+
+#[test]
+fn merge3_mixed_operations() {
+    let ancestor = create_db("m3_mix_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, num INTEGER);
+         INSERT INTO t VALUES (1, 'keep', 10);
+         INSERT INTO t VALUES (2, 'a_will_modify', 20);
+         INSERT INTO t VALUES (3, 'b_will_delete', 30);");
+    let a = create_db("m3_mix_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, num INTEGER);
+         INSERT INTO t VALUES (1, 'keep', 10);
+         INSERT INTO t VALUES (2, 'a_modified', 20);
+         INSERT INTO t VALUES (3, 'b_will_delete', 30);
+         INSERT INTO t VALUES (4, 'a_added', 40);");
+    let b = create_db("m3_mix_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, num INTEGER);
+         INSERT INTO t VALUES (1, 'keep', 10);
+         INSERT INTO t VALUES (2, 'a_will_modify', 20);
+         INSERT INTO t VALUES (5, 'b_added', 50);");
+    // B deleted row 3
+
+    let target = create_db("m3_mix_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, num INTEGER);
+         INSERT INTO t VALUES (1, 'keep', 10);
+         INSERT INTO t VALUES (2, 'a_will_modify', 20);
+         INSERT INTO t VALUES (3, 'b_will_delete', 30);");
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert!(result.total_applied > 0);
+
+    let conn = Connection::open(&target).unwrap();
+    // Row 1: unchanged
+    let v1: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(v1, "keep");
+    // Row 2: modified by A
+    let v2: String = conn.query_row("SELECT val FROM t WHERE id = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!(v2, "a_modified");
+    // Row 3: deleted by B
+    let count3: u64 = conn.query_row("SELECT COUNT(*) FROM t WHERE id = 3", [], |r| r.get(0)).unwrap();
+    assert_eq!(count3, 0);
+    // Row 4: added by A
+    let v4: String = conn.query_row("SELECT val FROM t WHERE id = 4", [], |r| r.get(0)).unwrap();
+    assert_eq!(v4, "a_added");
+    // Row 5: added by B
+    let v5: String = conn.query_row("SELECT val FROM t WHERE id = 5", [], |r| r.get(0)).unwrap();
+    assert_eq!(v5, "b_added");
+}

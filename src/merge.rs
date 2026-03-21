@@ -185,7 +185,7 @@ fn merge_table(conn: &duckdb::Connection, table_diff: &TableDiff) -> Result<Tabl
 }
 
 /// Convert a JSON value to a SQL literal.
-fn value_to_sql(v: &serde_json::Value) -> String {
+pub(crate) fn value_to_sql(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(b) => b.to_string(),

@@ -8,17 +8,28 @@ use crate::types::*;
 /// Compute a diff between two databases.
 pub fn diff(dual: &DualDatabase, options: &DiffOptions) -> Result<DiffReport> {
     let conn = dual.conn();
+    diff_with_aliases(conn, DualDatabase::BASE_ALIAS, DualDatabase::OTHER_ALIAS, options)
+}
 
-    let base_tables = schema::discover_tables(conn, DualDatabase::BASE_ALIAS)?;
-    let other_tables = schema::discover_tables(conn, DualDatabase::OTHER_ALIAS)?;
+/// Compute a diff using arbitrary alias names. Used by diff3 to reuse diff logic.
+pub(crate) fn diff_with_aliases(
+    conn: &Connection,
+    base_alias: &str,
+    other_alias: &str,
+    options: &DiffOptions,
+) -> Result<DiffReport> {
+    let base_tables = schema::discover_tables(conn, base_alias)?;
+    let other_tables = schema::discover_tables(conn, other_alias)?;
 
     let comparison = schema::compare_schemas(base_tables, other_tables, &options.key_overrides);
 
-    diff_from_comparison(conn, &comparison, options)
+    diff_from_comparison(conn, base_alias, other_alias, &comparison, options)
 }
 
 fn diff_from_comparison(
     conn: &Connection,
+    base_alias: &str,
+    other_alias: &str,
     comparison: &SchemaComparison,
     options: &DiffOptions,
 ) -> Result<DiffReport> {
@@ -31,7 +42,7 @@ fn diff_from_comparison(
 
         // Use only columns present in both databases to handle schema mismatches
         let effective_info = intersect_columns(base_info, other_info);
-        let table_diff = diff_table(conn, &effective_info, options)?;
+        let table_diff = diff_table(conn, base_alias, other_alias, &effective_info, options)?;
         table_diffs.push(table_diff);
     }
 
@@ -84,7 +95,13 @@ fn intersect_columns(base: &TableInfo, other: &TableInfo) -> TableInfo {
     }
 }
 
-fn diff_table(conn: &Connection, table_info: &TableInfo, options: &DiffOptions) -> Result<TableDiff> {
+fn diff_table(
+    conn: &Connection,
+    base_alias: &str,
+    other_alias: &str,
+    table_info: &TableInfo,
+    options: &DiffOptions,
+) -> Result<TableDiff> {
     let table_ref = &table_info.table_ref;
     let columns: Vec<String> = table_info.columns.iter().map(|c| c.name.clone()).collect();
 
@@ -96,10 +113,10 @@ fn diff_table(conn: &Connection, table_info: &TableInfo, options: &DiffOptions) 
         .unwrap_or_default();
 
     let (added, removed, modified) = if options.summary_only {
-        let added_count = count_added(conn, table_ref, key_strategy, &columns)?;
-        let removed_count = count_removed(conn, table_ref, key_strategy, &columns)?;
+        let added_count = count_added(conn, table_ref, key_strategy, &columns, base_alias, other_alias)?;
+        let removed_count = count_removed(conn, table_ref, key_strategy, &columns, base_alias, other_alias)?;
         let modified_count = if key_strategy.key_columns().is_some() {
-            count_modified(conn, table_ref, key_strategy, &columns)?
+            count_modified(conn, table_ref, key_strategy, &columns, base_alias, other_alias)?
         } else {
             0
         };
@@ -119,8 +136,8 @@ fn diff_table(conn: &Connection, table_info: &TableInfo, options: &DiffOptions) 
         });
     } else {
         match key_strategy.key_columns() {
-            Some(key_cols) => diff_with_keys(conn, table_ref, key_cols, &columns, &limit_clause)?,
-            None => diff_without_keys(conn, table_ref, &columns, &limit_clause)?,
+            Some(key_cols) => diff_with_keys(conn, table_ref, key_cols, &columns, &limit_clause, base_alias, other_alias)?,
+            None => diff_without_keys(conn, table_ref, &columns, &limit_clause, base_alias, other_alias)?,
         }
     };
 
@@ -145,9 +162,11 @@ fn diff_with_keys(
     key_cols: &[String],
     all_cols: &[String],
     limit_clause: &str,
+    base_alias: &str,
+    other_alias: &str,
 ) -> Result<(Vec<Row>, Vec<Row>, Vec<ModifiedRow>)> {
-    let base_table = table_ref.qualified(DualDatabase::BASE_ALIAS);
-    let other_table = table_ref.qualified(DualDatabase::OTHER_ALIAS);
+    let base_table = table_ref.qualified(base_alias);
+    let other_table = table_ref.qualified(other_alias);
 
     let join_on = key_cols
         .iter()
@@ -229,9 +248,11 @@ fn diff_without_keys(
     table_ref: &TableRef,
     all_cols: &[String],
     limit_clause: &str,
+    base_alias: &str,
+    other_alias: &str,
 ) -> Result<(Vec<Row>, Vec<Row>, Vec<ModifiedRow>)> {
-    let base_table = table_ref.qualified(DualDatabase::BASE_ALIAS);
-    let other_table = table_ref.qualified(DualDatabase::OTHER_ALIAS);
+    let base_table = table_ref.qualified(base_alias);
+    let other_table = table_ref.qualified(other_alias);
 
     let cast_cols = all_cols
         .iter()
@@ -260,9 +281,11 @@ fn count_added(
     table_ref: &TableRef,
     key_strategy: &KeyStrategy,
     all_cols: &[String],
+    base_alias: &str,
+    other_alias: &str,
 ) -> Result<usize> {
-    let base_table = table_ref.qualified(DualDatabase::BASE_ALIAS);
-    let other_table = table_ref.qualified(DualDatabase::OTHER_ALIAS);
+    let base_table = table_ref.qualified(base_alias);
+    let other_table = table_ref.qualified(other_alias);
 
     let sql = match key_strategy.key_columns() {
         Some(key_cols) => {
@@ -289,9 +312,11 @@ fn count_removed(
     table_ref: &TableRef,
     key_strategy: &KeyStrategy,
     all_cols: &[String],
+    base_alias: &str,
+    other_alias: &str,
 ) -> Result<usize> {
-    let base_table = table_ref.qualified(DualDatabase::BASE_ALIAS);
-    let other_table = table_ref.qualified(DualDatabase::OTHER_ALIAS);
+    let base_table = table_ref.qualified(base_alias);
+    let other_table = table_ref.qualified(other_alias);
 
     let sql = match key_strategy.key_columns() {
         Some(key_cols) => {
@@ -318,14 +343,16 @@ fn count_modified(
     table_ref: &TableRef,
     key_strategy: &KeyStrategy,
     all_cols: &[String],
+    base_alias: &str,
+    other_alias: &str,
 ) -> Result<usize> {
     let key_cols = match key_strategy.key_columns() {
         Some(cols) => cols,
         None => return Ok(0),
     };
 
-    let base_table = table_ref.qualified(DualDatabase::BASE_ALIAS);
-    let other_table = table_ref.qualified(DualDatabase::OTHER_ALIAS);
+    let base_table = table_ref.qualified(base_alias);
+    let other_table = table_ref.qualified(other_alias);
 
     let join_on = key_cols
         .iter()

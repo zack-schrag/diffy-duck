@@ -20,6 +20,9 @@ pub enum DiffError {
     #[error("No changes to merge")]
     NothingToMerge,
 
+    #[error("Three-way merge has {count} unresolved conflict(s)")]
+    Merge3Conflict { count: usize, details: Vec<String> },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

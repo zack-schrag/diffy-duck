@@ -94,6 +94,58 @@ impl SingleDatabase {
     }
 }
 
+/// An in-memory DuckDB connection with three databases ATTACHed for three-way diff/merge.
+pub struct TriDatabase {
+    conn: Connection,
+}
+
+impl TriDatabase {
+    pub const ANCESTOR_ALIAS: &'static str = "ancestor_db";
+    pub const A_ALIAS: &'static str = "a_db";
+    pub const B_ALIAS: &'static str = "b_db";
+
+    /// Open all three databases. Ancestor may be read-write (for merge3).
+    pub fn open(
+        ancestor: &DatabaseConfig,
+        a: &DatabaseConfig,
+        b: &DatabaseConfig,
+        ancestor_read_only: bool,
+    ) -> Result<Self> {
+        let config = Config::default();
+        let conn = Connection::open_in_memory_with_flags(config)
+            .map_err(|e| DiffError::OpenFailed {
+                path: ":memory:".into(),
+                reason: e.to_string(),
+            })?;
+
+        if ancestor.encryption_key.is_some()
+            || a.encryption_key.is_some()
+            || b.encryption_key.is_some()
+        {
+            load_encryption(&conn)?;
+        }
+
+        attach(&conn, &ancestor.path, Self::ANCESTOR_ALIAS, &ancestor.encryption_key, ancestor_read_only)?;
+        attach(&conn, &a.path, Self::A_ALIAS, &a.encryption_key, true)?;
+        attach(&conn, &b.path, Self::B_ALIAS, &b.encryption_key, true)?;
+
+        Ok(Self { conn })
+    }
+
+    /// Open all three databases read-only (for diff3).
+    pub fn open_read_only(
+        ancestor: &DatabaseConfig,
+        a: &DatabaseConfig,
+        b: &DatabaseConfig,
+    ) -> Result<Self> {
+        Self::open(ancestor, a, b, true)
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 fn load_encryption(conn: &Connection) -> Result<()> {
     // DuckDB's built-in encryption support
     conn.execute_batch("INSTALL httpfs; LOAD httpfs;")

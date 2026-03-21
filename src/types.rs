@@ -179,6 +179,136 @@ pub struct TableMergeResult {
     pub rows_updated: usize,
 }
 
+// ============================================================
+// Three-way diff/merge types
+// ============================================================
+
+/// Classification of a three-way change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Diff3ChangeOrigin {
+    /// Changed only in side A (relative to ancestor).
+    OnlyA,
+    /// Changed only in side B (relative to ancestor).
+    OnlyB,
+    /// Changed on both sides to the same result.
+    BothSame,
+    /// Changed on both sides to different results.
+    Conflict,
+}
+
+/// A row-level change in a three-way diff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Diff3RowChange {
+    Added {
+        row: Row,
+        origin: Diff3ChangeOrigin,
+        /// When both sides added the same key with different values.
+        other_row: Option<Row>,
+    },
+    Removed {
+        row: Row,
+        origin: Diff3ChangeOrigin,
+        /// When one side removed and the other modified.
+        modified_row: Option<Row>,
+    },
+    Modified {
+        key: Row,
+        column_changes: Vec<Diff3ColumnChange>,
+    },
+}
+
+/// A column-level change with three-way origin tracking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diff3ColumnChange {
+    pub column: String,
+    pub ancestor_value: serde_json::Value,
+    pub a_value: serde_json::Value,
+    pub b_value: serde_json::Value,
+    pub origin: Diff3ChangeOrigin,
+}
+
+/// Per-table three-way diff result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableDiff3 {
+    pub table: TableRef,
+    pub key_strategy: KeyStrategy,
+    pub columns: Vec<String>,
+    pub changes: Vec<Diff3RowChange>,
+    pub summary: TableDiff3Summary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TableDiff3Summary {
+    pub added_a: usize,
+    pub added_b: usize,
+    pub added_both: usize,
+    pub removed_a: usize,
+    pub removed_b: usize,
+    pub removed_both: usize,
+    pub modified_a: usize,
+    pub modified_b: usize,
+    pub modified_both: usize,
+    pub conflicts: usize,
+}
+
+impl TableDiff3Summary {
+    pub fn total_changes(&self) -> usize {
+        self.added_a + self.added_b + self.added_both
+            + self.removed_a + self.removed_b + self.removed_both
+            + self.modified_a + self.modified_b + self.modified_both
+            + self.conflicts
+    }
+}
+
+/// Full three-way diff report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diff3Report {
+    pub ancestor_path: String,
+    pub a_path: String,
+    pub b_path: String,
+    pub tables: Vec<TableDiff3>,
+    pub ancestor_only_tables: Vec<TableRef>,
+    pub a_only_tables: Vec<TableRef>,
+    pub b_only_tables: Vec<TableRef>,
+    pub summary: Diff3Summary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diff3Summary {
+    pub tables_compared: usize,
+    pub tables_with_changes: usize,
+    pub total_conflicts: usize,
+    pub total_non_conflicting: usize,
+}
+
+/// Strategy for resolving conflicts in a three-way merge.
+#[derive(Debug, Clone)]
+pub enum Merge3Strategy {
+    /// Accept side A's value for all conflicts.
+    AcceptA,
+    /// Accept side B's value for all conflicts.
+    AcceptB,
+    /// Fail on any conflict.
+    FailOnConflict,
+}
+
+/// Result of a three-way merge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Merge3Result {
+    pub tables: Vec<TableMerge3Result>,
+    pub total_applied: usize,
+    pub conflicts_resolved: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableMerge3Result {
+    pub table: TableRef,
+    pub rows_inserted: usize,
+    pub rows_deleted: usize,
+    pub rows_updated: usize,
+    pub conflicts_resolved: usize,
+}
+
 /// Quote a SQL identifier.
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))

@@ -2073,7 +2073,7 @@ fn emoji_merge_roundtrip() {
 }
 
 // ============================================================
-// 44. FULL TREELINE-LIKE SYNC SCENARIO
+// 44. FULL MULTI-TABLE SYNC SCENARIO
 // ============================================================
 
 #[test]

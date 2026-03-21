@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [".", "cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/zack-schrag/diffy-duck"
+
+[workspace.dependencies]
+duckdb = "1.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+colored = "2.1"
+indexmap = { version = "2.0", features = ["serde"] }
+diffy-duck = { path = "." }
+
+[package]
+name = "diffy-duck"
+description = "Row-level diffing and merging for DuckDB database files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["bundled"]
+bundled = ["duckdb/bundled"]
+
+[dependencies]
+duckdb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true

@@ -358,6 +358,67 @@ pub struct TableMerge3Result {
     pub conflicts_resolved: usize,
 }
 
+// ============================================================
+// Schema mismatch details
+// ============================================================
+
+/// Structured details about a schema mismatch between two databases.
+///
+/// Returned as part of `DiffError::SchemaMismatch` so callers can
+/// programmatically inspect what differs and fix schemas before retrying.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaMismatchDetails {
+    /// Columns present in the base/left database but not the other/right.
+    pub base_only_columns: Vec<ColumnInfo>,
+    /// Columns present in the other/right database but not the base/left.
+    pub other_only_columns: Vec<ColumnInfo>,
+    /// Columns present in both but with different data types.
+    pub type_mismatches: Vec<ColumnTypeMismatch>,
+}
+
+impl SchemaMismatchDetails {
+    /// Returns true if there are no differences.
+    pub fn is_empty(&self) -> bool {
+        self.base_only_columns.is_empty()
+            && self.other_only_columns.is_empty()
+            && self.type_mismatches.is_empty()
+    }
+
+    /// Human-readable description of the mismatch.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.base_only_columns.is_empty() {
+            let names: Vec<&str> = self.base_only_columns.iter().map(|c| c.name.as_str()).collect();
+            parts.push(format!("base has extra columns [{}]", names.join(", ")));
+        }
+        if !self.other_only_columns.is_empty() {
+            let names: Vec<&str> = self.other_only_columns.iter().map(|c| c.name.as_str()).collect();
+            parts.push(format!("other has extra columns [{}]", names.join(", ")));
+        }
+        if !self.type_mismatches.is_empty() {
+            let descs: Vec<String> = self.type_mismatches.iter()
+                .map(|m| format!("{} ({} vs {})", m.column, m.base_type, m.other_type))
+                .collect();
+            parts.push(format!("type mismatches: {}", descs.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
+impl fmt::Display for SchemaMismatchDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.describe())
+    }
+}
+
+/// A column that exists in both databases but with different types.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnTypeMismatch {
+    pub column: String,
+    pub base_type: String,
+    pub other_type: String,
+}
+
 /// Quote a SQL identifier.
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))

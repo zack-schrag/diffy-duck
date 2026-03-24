@@ -501,9 +501,18 @@ fn extra_column_in_other() {
     let other = create_db("extra_col_other",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, email VARCHAR);
          INSERT INTO t VALUES (1, 'Alice', 'alice@test.com');");
-    // Should diff only the shared columns (id, name) — no error
-    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
-    assert_eq!(report.tables[0].summary.total_changes(), 0);
+    // Should return a schema mismatch error (not silently ignore the extra column)
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert!(details.base_only_columns.is_empty());
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "email");
+            assert!(details.type_mismatches.is_empty());
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
 }
 
 #[test]
@@ -514,12 +523,17 @@ fn extra_column_in_base() {
     let other = create_db("extra_col_other2",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR);
          INSERT INTO t VALUES (1, 'Bob');");
-    // Shared columns: id, name. Name changed.
-    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
-    assert_eq!(report.tables[0].summary.modified_count, 1);
-    // Only 'name' should appear as changed, not 'age'
-    assert_eq!(report.tables[0].modified[0].changes.len(), 1);
-    assert_eq!(report.tables[0].modified[0].changes[0].column, "name");
+    // Should return a schema mismatch error
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.base_only_columns.len(), 1);
+            assert_eq!(details.base_only_columns[0].name, "age");
+            assert!(details.other_only_columns.is_empty());
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
 }
 
 // ============================================================
@@ -1682,13 +1696,16 @@ fn schema_evolution_extra_cols_in_other() {
          INSERT INTO t VALUES ('r1', 'Alice', 150.00, TRUE);
          INSERT INTO t VALUES ('r2', 'Bob', 200.00, FALSE);
          INSERT INTO t VALUES ('r3', 'Charlie', 300.00, FALSE);");
-    // Should use intersection of columns (id, name, amount)
-    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
-    assert_eq!(report.tables[0].summary.modified_count, 1); // r1 amount changed
-    assert_eq!(report.tables[0].summary.added_count, 1);    // r3 added
-    // new_col should not appear in changes
-    assert_eq!(report.tables[0].modified[0].changes.len(), 1);
-    assert_eq!(report.tables[0].modified[0].changes[0].column, "amount");
+    // Should return a schema mismatch error
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "new_col");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
 }
 
 #[test]
@@ -1701,10 +1718,16 @@ fn schema_evolution_extra_cols_in_base() {
         "CREATE TABLE t (id VARCHAR PRIMARY KEY, name VARCHAR);
          INSERT INTO t VALUES ('r1', 'Alice');
          INSERT INTO t VALUES ('r2', 'Charlie');");
-    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
-    // Only shared columns: id, name. r2 name changed.
-    assert_eq!(report.tables[0].summary.modified_count, 1);
-    assert_eq!(report.tables[0].modified[0].changes[0].column, "name");
+    // Should return a schema mismatch error
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.base_only_columns.len(), 1);
+            assert_eq!(details.base_only_columns[0].name, "old_col");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
 }
 
 // ============================================================
@@ -2837,4 +2860,497 @@ fn merge3_table_dropped_by_b_but_a_modified_conflict() {
         [], |r| r.get(0)
     ).unwrap();
     assert!(!exists3, "Table should be dropped (B's version wins)");
+}
+
+// ============================================================
+// SCHEMA MISMATCH DETECTION
+// ============================================================
+
+#[test]
+fn schema_mismatch_both_sides_extra_columns() {
+    let base = create_db("sm_both_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice', 30);");
+    let other = create_db("sm_both_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, email VARCHAR);
+         INSERT INTO t VALUES (1, 'Alice', 'a@test.com');");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.base_only_columns.len(), 1);
+            assert_eq!(details.base_only_columns[0].name, "age");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "email");
+            assert!(details.type_mismatches.is_empty());
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn schema_mismatch_type_difference() {
+    let base = create_db("sm_type_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'hello');");
+    let other = create_db("sm_type_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER);
+         INSERT INTO t VALUES (1, 42);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert!(details.base_only_columns.is_empty());
+            assert!(details.other_only_columns.is_empty());
+            assert_eq!(details.type_mismatches.len(), 1);
+            assert_eq!(details.type_mismatches[0].column, "val");
+            assert_eq!(details.type_mismatches[0].base_type, "VARCHAR");
+            assert_eq!(details.type_mismatches[0].other_type, "INTEGER");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn schema_mismatch_combined_extra_and_type_difference() {
+    let base = create_db("sm_combo_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, extra_base BOOLEAN);
+         INSERT INTO t VALUES (1, 'hi', true);");
+    let other = create_db("sm_combo_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, extra_other DATE);
+         INSERT INTO t VALUES (1, 42, '2024-01-01');");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(details.base_only_columns.len(), 1);
+            assert_eq!(details.base_only_columns[0].name, "extra_base");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "extra_other");
+            assert_eq!(details.type_mismatches.len(), 1);
+            assert_eq!(details.type_mismatches[0].column, "val");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn schema_match_identical_columns_succeeds() {
+    let base = create_db("sm_ok_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice', 30);");
+    let other = create_db("sm_ok_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, age INTEGER);
+         INSERT INTO t VALUES (1, 'Alice', 31);");
+    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
+    assert_eq!(report.tables[0].summary.modified_count, 1);
+}
+
+#[test]
+fn schema_mismatch_error_message_is_readable() {
+    let base = create_db("sm_msg_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR);");
+    let other = create_db("sm_msg_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, email VARCHAR);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("Schema mismatch"));
+    assert!(msg.contains("main.t"));
+    assert!(msg.contains("email"));
+}
+
+#[test]
+fn schema_mismatch_details_describe() {
+    let details = SchemaMismatchDetails {
+        base_only_columns: vec![ColumnInfo {
+            name: "age".to_string(),
+            data_type: "INTEGER".to_string(),
+            is_nullable: true,
+            ordinal_position: 2,
+        }],
+        other_only_columns: vec![ColumnInfo {
+            name: "email".to_string(),
+            data_type: "VARCHAR".to_string(),
+            is_nullable: true,
+            ordinal_position: 2,
+        }],
+        type_mismatches: vec![ColumnTypeMismatch {
+            column: "val".to_string(),
+            base_type: "VARCHAR".to_string(),
+            other_type: "INTEGER".to_string(),
+        }],
+    };
+    let desc = details.describe();
+    assert!(desc.contains("base has extra columns [age]"));
+    assert!(desc.contains("other has extra columns [email]"));
+    assert!(desc.contains("type mismatches: val (VARCHAR vs INTEGER)"));
+}
+
+#[test]
+fn schema_mismatch_details_is_empty() {
+    let empty = SchemaMismatchDetails {
+        base_only_columns: vec![],
+        other_only_columns: vec![],
+        type_mismatches: vec![],
+    };
+    assert!(empty.is_empty());
+
+    let not_empty = SchemaMismatchDetails {
+        base_only_columns: vec![ColumnInfo {
+            name: "x".to_string(),
+            data_type: "INTEGER".to_string(),
+            is_nullable: true,
+            ordinal_position: 0,
+        }],
+        other_only_columns: vec![],
+        type_mismatches: vec![],
+    };
+    assert!(!not_empty.is_empty());
+}
+
+#[test]
+fn schema_mismatch_only_affects_mismatched_table() {
+    // Two tables: one matches, one doesn't. The mismatch should be caught.
+    let base = create_db("sm_multi_base",
+        "CREATE TABLE good (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO good VALUES (1, 'ok');
+         CREATE TABLE bad (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO bad VALUES (1, 'ok');");
+    let other = create_db("sm_multi_other",
+        "CREATE TABLE good (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO good VALUES (1, 'ok');
+         CREATE TABLE bad (id INTEGER PRIMARY KEY, val VARCHAR, extra INTEGER);
+         INSERT INTO bad VALUES (1, 'ok', 42);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert!(table.contains("bad"));
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "extra");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn schema_mismatch_multiple_extra_columns() {
+    let base = create_db("sm_multi_col_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR);");
+    let other = create_db("sm_multi_col_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, email VARCHAR, phone VARCHAR, age INTEGER);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(details.other_only_columns.len(), 3);
+            let names: Vec<&str> = details.other_only_columns.iter().map(|c| c.name.as_str()).collect();
+            assert!(names.contains(&"email"));
+            assert!(names.contains(&"phone"));
+            assert!(names.contains(&"age"));
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+// ============================================================
+// SCHEMA MISMATCH — MERGE
+// ============================================================
+
+#[test]
+fn merge_schema_mismatch_returns_error() {
+    let base = create_db("sm_merge_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR);
+         INSERT INTO t VALUES (1, 'Alice');");
+    let other = create_db("sm_merge_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR, email VARCHAR);
+         INSERT INTO t VALUES (1, 'Alice', 'a@test.com');
+         INSERT INTO t VALUES (2, 'Bob', 'b@test.com');");
+    let err = merge(&db_config(&base), &db_config(&other), &MergeStrategy::AcceptAll).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn merge_schema_mismatch_base_untouched() {
+    let base = create_db("sm_merge_untouched_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'original');");
+    let other = create_db("sm_merge_untouched_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, extra INTEGER);
+         INSERT INTO t VALUES (1, 'changed', 99);");
+    let _ = merge(&db_config(&base), &db_config(&other), &MergeStrategy::AcceptAll);
+
+    // Verify base is untouched after the error
+    let conn = Connection::open(&base).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "original");
+}
+
+// ============================================================
+// SCHEMA MISMATCH — DIFF3
+// ============================================================
+
+#[test]
+fn diff3_schema_mismatch_ancestor_vs_a() {
+    let ancestor = create_db("sm_d3_anc_a_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_d3_anc_a_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, new_col INTEGER);
+         INSERT INTO t VALUES (1, 'changed', 42);");
+    let b = create_db("sm_d3_anc_a_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let err = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "new_col");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn diff3_schema_mismatch_ancestor_vs_b() {
+    let ancestor = create_db("sm_d3_anc_b_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_d3_anc_b_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let b = create_db("sm_d3_anc_b_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, extra BOOLEAN);
+         INSERT INTO t VALUES (1, 'orig', true);");
+    let err = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "extra");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn diff3_schema_mismatch_a_vs_b_new_table() {
+    // Both A and B have a new table not in ancestor, but with different columns
+    let ancestor = create_db("sm_d3_ab_new_anc",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');");
+    let a = create_db("sm_d3_ab_new_a",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE new_table (id INTEGER PRIMARY KEY, a_col VARCHAR);
+         INSERT INTO new_table VALUES (1, 'from_a');");
+    let b = create_db("sm_d3_ab_new_b",
+        "CREATE TABLE shared (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO shared VALUES (1, 'x');
+         CREATE TABLE new_table (id INTEGER PRIMARY KEY, b_col INTEGER);
+         INSERT INTO new_table VALUES (1, 99);");
+    // The diff3 code diffs A vs B for tables in both but not ancestor.
+    // This should hit schema mismatch for new_table.
+    let err = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert!(table.contains("new_table"));
+            // a_col in A only, b_col in B only
+            assert!(!details.base_only_columns.is_empty() || !details.other_only_columns.is_empty());
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn diff3_identical_schemas_succeeds() {
+    let ancestor = create_db("sm_d3_ok_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_d3_ok_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'changed_a');");
+    let b = create_db("sm_d3_ok_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'changed_b');");
+    let report = diff3(&db_config(&ancestor), &db_config(&a), &db_config(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 1); // both modified same row
+}
+
+// ============================================================
+// SCHEMA MISMATCH — MERGE3
+// ============================================================
+
+#[test]
+fn merge3_schema_mismatch_returns_error() {
+    let ancestor = create_db("sm_m3_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_m3_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, new_col INTEGER);
+         INSERT INTO t VALUES (1, 'a_val', 42);");
+    let b = create_db("sm_m3_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'b_val');");
+    let target = create_db("sm_m3_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let err = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+#[test]
+fn merge3_schema_mismatch_ancestor_untouched() {
+    let ancestor = create_db("sm_m3_untouched_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_m3_untouched_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, extra BOOLEAN);
+         INSERT INTO t VALUES (1, 'changed', true);");
+    let b = create_db("sm_m3_untouched_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'other');");
+    let target = create_db("sm_m3_untouched_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let _ = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptA);
+
+    // Target should be untouched — error happens during diff phase before any writes
+    let conn = Connection::open(&target).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "orig");
+}
+
+#[test]
+fn merge3_both_sides_schema_mismatch() {
+    // Both A and B have different schemas from ancestor
+    let ancestor = create_db("sm_m3_both_anc",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let a = create_db("sm_m3_both_a",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, a_col INTEGER);
+         INSERT INTO t VALUES (1, 'a', 1);");
+    let b = create_db("sm_m3_both_b",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, b_col BOOLEAN);
+         INSERT INTO t VALUES (1, 'b', true);");
+    let target = create_db("sm_m3_both_target",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let err = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { .. } => { /* expected */ }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+// ============================================================
+// SCHEMA MISMATCH — SERIALIZATION
+// ============================================================
+
+#[test]
+fn schema_mismatch_details_serializable() {
+    let details = SchemaMismatchDetails {
+        base_only_columns: vec![ColumnInfo {
+            name: "old_col".to_string(),
+            data_type: "VARCHAR".to_string(),
+            is_nullable: true,
+            ordinal_position: 3,
+        }],
+        other_only_columns: vec![],
+        type_mismatches: vec![ColumnTypeMismatch {
+            column: "val".to_string(),
+            base_type: "VARCHAR".to_string(),
+            other_type: "INTEGER".to_string(),
+        }],
+    };
+    let json = serde_json::to_string(&details).unwrap();
+    let parsed: SchemaMismatchDetails = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.base_only_columns.len(), 1);
+    assert_eq!(parsed.type_mismatches.len(), 1);
+    assert_eq!(parsed.type_mismatches[0].column, "val");
+}
+
+// ============================================================
+// SCHEMA MISMATCH — KEYLESS TABLE
+// ============================================================
+
+#[test]
+fn schema_mismatch_keyless_table() {
+    let base = create_db("sm_keyless_base",
+        "CREATE TABLE t (name VARCHAR, val INTEGER);
+         INSERT INTO t VALUES ('Alice', 1);");
+    let other = create_db("sm_keyless_other",
+        "CREATE TABLE t (name VARCHAR, val INTEGER, extra BOOLEAN);
+         INSERT INTO t VALUES ('Alice', 1, true);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "main.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+            assert_eq!(details.other_only_columns[0].name, "extra");
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+// ============================================================
+// SCHEMA MISMATCH — DIFFERENT SCHEMAS (NAMESPACES)
+// ============================================================
+
+#[test]
+fn schema_mismatch_in_custom_namespace() {
+    let base = create_db("sm_ns_base",
+        "CREATE SCHEMA plugins;
+         CREATE TABLE plugins.t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO plugins.t VALUES (1, 'x');");
+    let other = create_db("sm_ns_other",
+        "CREATE SCHEMA plugins;
+         CREATE TABLE plugins.t (id INTEGER PRIMARY KEY, val VARCHAR, extra INTEGER);
+         INSERT INTO plugins.t VALUES (1, 'x', 42);");
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap_err();
+    match err {
+        DiffError::SchemaMismatch { table, details } => {
+            assert_eq!(table, "plugins.t");
+            assert_eq!(details.other_only_columns.len(), 1);
+        }
+        other => panic!("Expected SchemaMismatch, got: {other:?}"),
+    }
+}
+
+// ============================================================
+// SCHEMA MISMATCH — MATCH AFTER CALLER FIXES SCHEMA
+// ============================================================
+
+#[test]
+fn schema_mismatch_fixed_then_diff_succeeds() {
+    // Simulate the workflow: diff fails, caller fixes schema, diff succeeds
+    let base = create_db("sm_fix_base",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);
+         INSERT INTO t VALUES (1, 'orig');");
+    let other = create_db("sm_fix_other",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR, extra INTEGER);
+         INSERT INTO t VALUES (1, 'changed', 42);");
+
+    // First attempt fails
+    let err = diff(&db_config(&base), &db_config(&other), &default_opts());
+    assert!(err.is_err());
+
+    // "Fix" by adding the missing column to base
+    let conn = Connection::open(&base).unwrap();
+    conn.execute_batch("ALTER TABLE t ADD COLUMN extra INTEGER;").unwrap();
+    drop(conn);
+
+    // Second attempt succeeds
+    let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
+    assert_eq!(report.tables[0].summary.modified_count, 1);
 }

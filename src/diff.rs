@@ -40,9 +40,9 @@ fn diff_from_comparison(
             continue;
         }
 
-        // Use only columns present in both databases to handle schema mismatches
-        let effective_info = intersect_columns(base_info, other_info);
-        let table_diff = diff_table(conn, base_alias, other_alias, &effective_info, options)?;
+        // Require matching schemas — error if columns differ
+        schema::check_column_compatibility(base_info, other_info)?;
+        let table_diff = diff_table(conn, base_alias, other_alias, base_info, options)?;
         table_diffs.push(table_diff);
     }
 
@@ -70,29 +70,6 @@ fn diff_from_comparison(
             total_modified,
         },
     })
-}
-
-/// When base and other have different columns, use only the intersection.
-fn intersect_columns(base: &TableInfo, other: &TableInfo) -> TableInfo {
-    let other_col_names: std::collections::HashSet<&str> = other
-        .columns
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect();
-
-    let shared_columns: Vec<ColumnInfo> = base
-        .columns
-        .iter()
-        .filter(|c| other_col_names.contains(c.name.as_str()))
-        .cloned()
-        .collect();
-
-    TableInfo {
-        table_ref: base.table_ref.clone(),
-        columns: shared_columns,
-        key_strategy: base.key_strategy.clone(),
-        row_count: base.row_count,
-    }
 }
 
 fn diff_table(

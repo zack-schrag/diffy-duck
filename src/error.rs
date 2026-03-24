@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::types::SchemaMismatchDetails;
+
 #[derive(Error, Debug)]
 pub enum DiffError {
     #[error("Database error: {0}")]
@@ -11,8 +13,11 @@ pub enum DiffError {
     #[error("Encryption key required for '{path}'")]
     EncryptionRequired { path: String },
 
-    #[error("Schema mismatch for table '{table}': {reason}")]
-    SchemaMismatch { table: String, reason: String },
+    #[error("Schema mismatch for table '{table}': {details}")]
+    SchemaMismatch {
+        table: String,
+        details: SchemaMismatchDetails,
+    },
 
     #[error("Table not found: '{table}' in {database}")]
     TableNotFound { table: String, database: String },

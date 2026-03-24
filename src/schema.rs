@@ -220,4 +220,72 @@ pub fn filter_table(table_ref: &TableRef, options: &DiffOptions) -> bool {
     true
 }
 
-use crate::types::DiffOptions;
+use crate::error::DiffError;
+use crate::types::{ColumnTypeMismatch, DiffOptions, SchemaMismatchDetails};
+
+/// Check that two tables have compatible column schemas.
+///
+/// Returns `Ok(())` if all columns match by name and type.
+/// Returns `Err(DiffError::SchemaMismatch)` with structured details if not.
+pub fn check_column_compatibility(
+    base: &TableInfo,
+    other: &TableInfo,
+) -> std::result::Result<(), DiffError> {
+    let base_by_name: HashMap<&str, &ColumnInfo> = base
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let other_by_name: HashMap<&str, &ColumnInfo> = other
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+
+    let base_only_columns: Vec<ColumnInfo> = base
+        .columns
+        .iter()
+        .filter(|c| !other_by_name.contains_key(c.name.as_str()))
+        .cloned()
+        .collect();
+
+    let other_only_columns: Vec<ColumnInfo> = other
+        .columns
+        .iter()
+        .filter(|c| !base_by_name.contains_key(c.name.as_str()))
+        .cloned()
+        .collect();
+
+    let type_mismatches: Vec<ColumnTypeMismatch> = base
+        .columns
+        .iter()
+        .filter_map(|bc| {
+            other_by_name.get(bc.name.as_str()).and_then(|oc| {
+                if bc.data_type != oc.data_type {
+                    Some(ColumnTypeMismatch {
+                        column: bc.name.clone(),
+                        base_type: bc.data_type.clone(),
+                        other_type: oc.data_type.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    let details = SchemaMismatchDetails {
+        base_only_columns,
+        other_only_columns,
+        type_mismatches,
+    };
+
+    if details.is_empty() {
+        Ok(())
+    } else {
+        Err(DiffError::SchemaMismatch {
+            table: base.table_ref.to_string(),
+            details,
+        })
+    }
+}

@@ -1,16 +1,12 @@
 # diffy-duck
 
-Row-level diffing and merging for DuckDB database files. Like `sqldiff` for SQLite, but for DuckDB.
+Row-level diffing and merging for DuckDB database files. Like `sqldiff` for SQLite, but for DuckDB — with three-way merge support.
 
-Takes two `.duckdb` files and tells you exactly what rows were added, removed, or modified in each table — then optionally merges the changes.
+Takes two (or three) `.duckdb` files and tells you exactly what rows were added, removed, or modified in each table — then optionally merges the changes.
 
 ## Install
 
-```bash
-cargo install diffy-duck-cli
-```
-
-Or build from source:
+Build from source:
 
 ```bash
 git clone https://github.com/zack-schrag/diffy-duck.git
@@ -22,6 +18,8 @@ cargo build --release
 ## Usage
 
 ### Diff
+
+Compare two databases row by row:
 
 ```bash
 diffy-duck diff base.duckdb other.duckdb
@@ -76,51 +74,50 @@ Merges are transactional — if anything fails, the base file is left untouched.
 
 ### Three-way diff
 
-Compare an ancestor with two diverged databases to identify conflicts:
+Given a common ancestor and two diverged copies, identify which changes came from which side and whether they conflict:
 
 ```bash
-diffy-duck diff3 ancestor.duckdb a.duckdb b.duckdb
+diffy-duck diff3 ancestor.duckdb side_a.duckdb side_b.duckdb
 ```
 
 ```
-Three-way diff: ancestor.duckdb vs a.duckdb vs b.duckdb
+Three-way diff: ancestor=ancestor.duckdb, A=side_a.duckdb, B=side_b.duckdb
 
-=== Table: main.users ===
+=== Table: main.transactions ===
 Key: id (PRIMARY KEY)
 
-  Changes from A:
-    ~ Key: id=2  name: "Bob" -> "Robert" (OnlyA)
+  +2 added (A only)
+  +2 added (B only)
+  !1 conflict
+    + [A] id=7, account_id=1, description="Netflix", amount=-15.99
+    + [B] id=9, account_id=3, description="Uber", amount=-18.50
+    ~ [CONFLICT] Key: id=2
+      description: ancestor="Whole Foods", A="Whole Foods Market", B="Whole Foods #123" [CONFLICT]
 
-  Changes from B:
-    + id=4, name="Diana" (OnlyB)
-
-  Conflicts:
-    ~ Key: id=1  email: A="alice@new.com" vs B="alice@work.com"
-
-Summary: 1 table compared, 1 conflict, 2 non-conflicting changes
+Summary: 3 tables compared, 3 with changes, 1 conflict
 ```
+
+Exits with code 1 if conflicts exist, making it easy to use in scripts.
 
 ### Three-way merge
 
-Merge changes from both sides onto the ancestor:
+Apply non-conflicting changes from both sides onto the ancestor:
 
 ```bash
 # Fail if any conflicts exist
-diffy-duck merge3 ancestor.duckdb a.duckdb b.duckdb --on-conflict fail
+diffy-duck merge3 ancestor.duckdb side_a.duckdb side_b.duckdb
 
-# Accept A's values for all conflicts
-diffy-duck merge3 ancestor.duckdb a.duckdb b.duckdb --on-conflict accept-a
+# Accept side A's version of conflicts
+diffy-duck merge3 ancestor.duckdb side_a.duckdb side_b.duckdb --on-conflict accept-a
 
-# Accept B's values for all conflicts
-diffy-duck merge3 ancestor.duckdb a.duckdb b.duckdb --on-conflict accept-b
+# Accept side B's version of conflicts
+diffy-duck merge3 ancestor.duckdb side_a.duckdb side_b.duckdb --on-conflict accept-b
 
 # Preview without applying
-diffy-duck merge3 ancestor.duckdb a.duckdb b.duckdb --on-conflict accept-a --dry-run
+diffy-duck merge3 ancestor.duckdb side_a.duckdb side_b.duckdb --dry-run
 ```
 
-Non-conflicting changes from both sides are always applied. The `--on-conflict` strategy only affects rows/columns where A and B disagree.
-
-Merge3 modifies the ancestor file in place (within a transaction). The typical pattern is to copy the ancestor first, then merge onto the copy.
+Non-conflicting changes from both sides are always applied. The `--on-conflict` strategy only affects rows/columns where A and B disagree. The ancestor database is modified in place; the other two are read-only.
 
 ### Schema inspection
 
@@ -133,9 +130,11 @@ diffy-duck schema mydata.duckdb
 - **Auto-discovery** — finds all tables, columns, and primary keys automatically
 - **Primary key diffing** — uses JOINs to detect added, removed, and modified rows
 - **Keyless table support** — falls back to EXCEPT (set comparison) for tables without primary keys
+- **Three-way diff** — given a common ancestor, identifies which side made each change and detects conflicts
+- **Three-way merge** — applies non-conflicting changes from both sides, with configurable conflict resolution (`accept-a`, `accept-b`, or `fail`)
+- **New and dropped table handling** — detects tables created or removed on either side during three-way operations
 - **Schema/namespace support** — handles `schema.table` (e.g., DuckDB schemas for plugin isolation)
 - **Schema mismatch detection** — returns a structured error when tables have different columns across databases, telling you exactly which columns are missing or have type differences, so you can fix schemas before retrying
-- **Three-way diff & merge** — detects conflicts when two copies diverge from a common ancestor, with configurable resolution strategies
 - **Encrypted databases** — supports DuckDB's AES-256 encryption with per-file keys
 - **Structured output** — JSON output for building tools on top (GUIs, sync engines, etc.)
 - **Selective merge** — choose which tables to merge, not all-or-nothing
@@ -160,6 +159,8 @@ Library users can match on `DiffError::SchemaMismatch { table, details }` to pro
 
 ## Options
 
+### diff
+
 ```
 diffy-duck diff <base> <other> [OPTIONS]
     --format <json|table>        Output format (default: table)
@@ -174,24 +175,63 @@ diffy-duck diff <base> <other> [OPTIONS]
     --other-key <key>            Encryption key for other database
     --base-key-env <VAR>         Read base encryption key from env var
     --other-key-env <VAR>        Read other encryption key from env var
+```
 
+### diff3
+
+```
 diffy-duck diff3 <ancestor> <a> <b> [OPTIONS]
     --format <json|table>        Output format (default: table)
     --key <table:col1,col2>      Override primary key for a table (repeatable)
-    --base-key <key>             Encryption key for ancestor database
+    --include-table <name>       Only diff these tables (repeatable)
+    --exclude-table <name>       Skip these tables (repeatable)
+    --include-schema <name>      Only diff tables in these schemas
+    --exclude-schema <name>      Skip tables in these schemas
+    --summary                    Show counts only, not row details
+    --max-rows <N>               Limit rows shown per table
+    --ancestor-key <key>         Encryption key for ancestor database
     --a-key <key>                Encryption key for A database
     --b-key <key>                Encryption key for B database
+    --ancestor-key-env <VAR>     Read ancestor encryption key from env var
+    --a-key-env <VAR>            Read A encryption key from env var
+    --b-key-env <VAR>            Read B encryption key from env var
+```
 
+### merge
+
+```
+diffy-duck merge <base> <other> [OPTIONS]
+    --all                        Accept all changes from other
+    --tables <names>             Accept changes only from these tables (comma-separated)
+    --dry-run                    Preview without applying
+    --base-key <key>             Encryption key for base database
+    --other-key <key>            Encryption key for other database
+    --base-key-env <VAR>         Read base encryption key from env var
+    --other-key-env <VAR>        Read other encryption key from env var
+```
+
+### merge3
+
+```
 diffy-duck merge3 <ancestor> <a> <b> [OPTIONS]
-    --on-conflict <strategy>     accept-a | accept-b | fail (required)
-    --dry-run                    Preview without applying changes
-    --format <json|table>        Output format (default: table)
-    --base-key <key>             Encryption key for ancestor database
+    --on-conflict <strategy>     accept-a | accept-b | fail (default: fail)
+    --dry-run                    Preview without applying
+    --ancestor-key <key>         Encryption key for ancestor database
     --a-key <key>                Encryption key for A database
     --b-key <key>                Encryption key for B database
+    --ancestor-key-env <VAR>     Read ancestor encryption key from env var
+    --a-key-env <VAR>            Read A encryption key from env var
+    --b-key-env <VAR>            Read B encryption key from env var
 ```
 
 ## Use as a Rust library
+
+Add to your `Cargo.toml`:
+
+```toml
+[dependencies]
+diffy-duck = { git = "https://github.com/zack-schrag/diffy-duck.git" }
+```
 
 ```rust
 use diffy_duck::{DatabaseConfig, DiffOptions, DiffError, MergeStrategy, Merge3Strategy};
@@ -231,38 +271,28 @@ match diffy_duck::diff3(&ancestor, &a, &b, &DiffOptions::default()) {
 diffy_duck::merge3(&ancestor, &a, &b, &Merge3Strategy::AcceptA)?;
 ```
 
-The library bundles DuckDB by default. To use your own DuckDB installation:
+The library bundles DuckDB by default. To link against your own DuckDB installation:
 
 ```toml
 [dependencies]
-diffy-duck = { version = "0.1", default-features = false }
+diffy-duck = { git = "https://github.com/zack-schrag/diffy-duck.git", default-features = false }
 ```
-
-## Performance
-
-All diffing happens inside DuckDB's SQL engine — tables are never loaded into Rust memory. DuckDB handles the JOINs with parallel hash joins on its columnar engine.
-
-| Scale | Diff | Merge |
-|---|---|---|
-| 1M rows, 300 changes | 1s | 2s |
-| 10M rows, 20K changes | 2s | 5s |
-
-Merge is row-by-row (one SQL statement per change), so it's optimized for the sync use case (small number of changes between copies) rather than bulk data migration.
 
 ## How it works
 
 1. Opens an in-memory DuckDB connection
-2. ATTACHes both database files simultaneously
+2. ATTACHes the database files simultaneously (two for diff/merge, three for diff3/merge3)
 3. Discovers tables, columns, and primary keys via DuckDB's catalog (`duckdb_tables()`, `duckdb_constraints()`)
 4. For tables with primary keys: `LEFT JOIN` finds added/removed rows, `JOIN` with `IS DISTINCT FROM` finds modifications
 5. For keyless tables: `EXCEPT` detects additions and removals (cannot detect modifications without a row identity)
-6. Merge applies changes via `INSERT`/`DELETE`/`UPDATE` within a transaction
+6. For three-way operations: diffs each side against the ancestor, then cross-references to classify changes by origin and detect conflicts
+7. Merge applies changes via `INSERT`/`DELETE`/`UPDATE` within a transaction
 
 ## Limitations
 
 - **DuckDB files only** — operates on `.duckdb` database files, not parquet/CSV directly. You can import those into DuckDB first (`CREATE TABLE t AS SELECT * FROM 'data.parquet'`).
 - **Keyless tables** — without a primary key, modifications appear as a removal + addition. Use `--key` to specify one.
-- **Type inference from VARCHAR** — all values pass through `VARCHAR` casting for reliable cross-type reading. This means a VARCHAR column containing `"42"` will appear as a number in JSON output.
+- **Row-by-row merge** — merge applies one SQL statement per changed row, optimized for the sync use case (small number of changes between copies) rather than bulk data migration.
 
 ## License
 

@@ -6,6 +6,13 @@ use crate::types::*;
 /// Apply non-conflicting changes from a three-way diff onto the ancestor database.
 /// For conflicts, the strategy determines which side wins.
 /// Also handles tables not present in the ancestor (copies or two-way merges).
+///
+/// **Not atomic.** Deletes are committed per table (child tables first)
+/// because DuckDB's foreign-key check does not see same-transaction
+/// deletes — a parent-row delete only succeeds once its referencing rows'
+/// deletes are committed. On error the target may be left partially
+/// merged, so merge into a disposable copy of the ancestor and discard it
+/// on failure.
 pub fn merge3(
     conn: &duckdb::Connection,
     report: &Diff3Report,
@@ -27,20 +34,77 @@ pub fn merge3(
         });
     }
 
+    // Merge tables that exist in ancestor, in two FK-aware passes: deletes
+    // with children before parents, then inserts/updates with parents
+    // before children. A single per-table pass violates foreign keys
+    // whenever one side added a parent row and child rows referencing it
+    // (or deleted both) and the tables' discovery order doesn't match the
+    // dependency order.
+    let changed: Vec<&TableDiff3> = report
+        .tables
+        .iter()
+        .filter(|t| t.summary.total_changes() > 0)
+        .collect();
+    let refs: Vec<TableRef> = changed.iter().map(|t| t.table.clone()).collect();
+    let edges = fk_edges(conn)?;
+    let parent_first = parent_first_order(&refs, &edges);
+    let position = |t: &TableRef| {
+        parent_first
+            .iter()
+            .position(|x| x == t)
+            .unwrap_or(usize::MAX)
+    };
+    let mut sorted = changed;
+    sorted.sort_by_key(|t| position(&t.table));
+
+    let mut merged: indexmap::IndexMap<TableRef, TableMerge3Result> = sorted
+        .iter()
+        .map(|t| {
+            (
+                t.table.clone(),
+                TableMerge3Result {
+                    table: t.table.clone(),
+                    rows_inserted: 0,
+                    rows_deleted: 0,
+                    rows_updated: 0,
+                    conflicts_resolved: 0,
+                },
+            )
+        })
+        .collect();
+
+    // Pass 1: deletes, children first, committed per table — DuckDB's FK
+    // check doesn't see same-transaction deletes, so a parent-row delete
+    // only succeeds after its children's deletes are committed.
+    for table_diff3 in sorted.iter().rev() {
+        conn.execute_batch("BEGIN TRANSACTION")?;
+        match merge3_table(conn, table_diff3, strategy, MergePass::Deletes) {
+            Ok(r) => {
+                conn.execute_batch("COMMIT")?;
+                accumulate(merged.get_mut(&table_diff3.table).expect("seeded above"), &r);
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(table_error(&table_diff3.table, e));
+            }
+        }
+    }
+
     conn.execute_batch("BEGIN TRANSACTION")?;
 
     let result = (|| -> Result<Merge3Result> {
-        let mut table_results = Vec::new();
         let mut total_applied = 0;
         let mut total_conflicts_resolved = 0;
 
-        // Merge tables that exist in ancestor
-        for table_diff3 in &report.tables {
-            if table_diff3.summary.total_changes() == 0 {
-                continue;
-            }
+        // Pass 2: inserts + updates, parents first.
+        for table_diff3 in &sorted {
+            let r = merge3_table(conn, table_diff3, strategy, MergePass::Upserts)
+                .map_err(|e| table_error(&table_diff3.table, e))?;
+            accumulate(merged.get_mut(&table_diff3.table).expect("seeded above"), &r);
+        }
 
-            let table_result = merge3_table(conn, table_diff3, strategy)?;
+        let mut table_results = Vec::new();
+        for table_result in merged.values().cloned() {
             total_applied += table_result.rows_inserted
                 + table_result.rows_deleted
                 + table_result.rows_updated;
@@ -85,10 +149,113 @@ pub fn merge3(
     }
 }
 
+/// Which change kinds a `merge3_table` invocation applies. Deletes and
+/// upserts run as separate global passes with opposite FK orderings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MergePass {
+    Deletes,
+    Upserts,
+}
+
+fn table_error(table: &TableRef, e: DiffError) -> DiffError {
+    DiffError::MergeTableFailed {
+        table: format!("{}.{}", table.schema, table.name),
+        source: Box::new(e),
+    }
+}
+
+fn accumulate(into: &mut TableMerge3Result, from: &TableMerge3Result) {
+    into.rows_inserted += from.rows_inserted;
+    into.rows_deleted += from.rows_deleted;
+    into.rows_updated += from.rows_updated;
+    into.conflicts_resolved += from.conflicts_resolved;
+}
+
+/// `(child, parent)` foreign-key edges in the ancestor (merge target)
+/// database, parsed from `duckdb_constraints()`.
+fn fk_edges(conn: &duckdb::Connection) -> Result<Vec<(TableRef, TableRef)>> {
+    let mut stmt = conn.prepare(
+        "SELECT schema_name, table_name, constraint_text
+         FROM duckdb_constraints()
+         WHERE database_name = ? AND constraint_type = 'FOREIGN KEY'",
+    )?;
+    let rows = stmt.query_map([TriDatabase::ANCESTOR_ALIAS], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+
+    let mut edges = Vec::new();
+    for row in rows {
+        let (schema, table, text) = row?;
+        if let Some((parent_schema, parent_name)) = parse_referenced_table(&text) {
+            // An unqualified REFERENCES resolves to the child's schema.
+            let parent = TableRef::new(parent_schema.unwrap_or_else(|| schema.clone()), parent_name);
+            edges.push((TableRef::new(schema, table), parent));
+        }
+    }
+    Ok(edges)
+}
+
+/// Parse the referenced table out of a constraint text like
+/// `FOREIGN KEY (account_id) REFERENCES sys_accounts(account_id)`.
+/// Returns `(schema, name)` with schema `None` when unqualified.
+fn parse_referenced_table(text: &str) -> Option<(Option<String>, String)> {
+    let idx = text.find("REFERENCES")?;
+    let rest = text[idx + "REFERENCES".len()..].trim_start();
+    let end = rest.find('(')?;
+    let name = rest[..end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let unquote = |s: &str| s.trim().trim_matches('"').to_string();
+    match name.split_once('.') {
+        Some((s, t)) => Some((Some(unquote(s)), unquote(t))),
+        None => Some((None, unquote(name))),
+    }
+}
+
+/// Stable parent-first ordering of `tables` under FK `edges`. Tables with
+/// no dependency relationship keep their input order; tables in a cycle
+/// (including self-references) are appended in input order at the end.
+fn parent_first_order(tables: &[TableRef], edges: &[(TableRef, TableRef)]) -> Vec<TableRef> {
+    let in_set: std::collections::HashSet<&TableRef> = tables.iter().collect();
+    let mut done: std::collections::HashSet<TableRef> = std::collections::HashSet::new();
+    let mut out: Vec<TableRef> = Vec::with_capacity(tables.len());
+    let mut remaining: Vec<&TableRef> = tables.iter().collect();
+
+    while !remaining.is_empty() {
+        let before = out.len();
+        remaining.retain(|t| {
+            let ready = edges.iter().all(|(child, parent)| {
+                // A table is blocked while it has an unemitted parent that
+                // participates in this merge (self-references never block).
+                !(&child == t && in_set.contains(parent) && &parent != t && !done.contains(parent))
+            });
+            if ready {
+                out.push((*t).clone());
+                done.insert((*t).clone());
+                false
+            } else {
+                true
+            }
+        });
+        if out.len() == before {
+            // Dependency cycle — apply the rest in input order, best effort.
+            out.extend(remaining.iter().map(|t| (*t).clone()));
+            break;
+        }
+    }
+    out
+}
+
 fn merge3_table(
     conn: &duckdb::Connection,
     table_diff3: &TableDiff3,
     strategy: &Merge3Strategy,
+    pass: MergePass,
 ) -> Result<TableMerge3Result> {
     let ancestor_table = table_diff3.table.qualified(TriDatabase::ANCESTOR_ALIAS);
     let a_table = table_diff3.table.qualified(TriDatabase::A_ALIAS);
@@ -108,6 +275,14 @@ fn merge3_table(
     let mut conflicts_resolved = 0;
 
     for change in &table_diff3.changes {
+        // Deletes and upserts run in separate passes (opposite FK orders).
+        let is_delete = matches!(change, Diff3RowChange::Removed { .. });
+        match pass {
+            MergePass::Deletes if !is_delete => continue,
+            MergePass::Upserts if is_delete => continue,
+            _ => {}
+        }
+
         match change {
             Diff3RowChange::Added {
                 row,

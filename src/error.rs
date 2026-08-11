@@ -28,6 +28,13 @@ pub enum DiffError {
     #[error("Three-way merge has {count} unresolved conflict(s)")]
     Merge3Conflict { count: usize, details: Vec<String> },
 
+    #[error("Failed to merge table '{table}': {source}")]
+    MergeTableFailed {
+        table: String,
+        #[source]
+        source: Box<DiffError>,
+    },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

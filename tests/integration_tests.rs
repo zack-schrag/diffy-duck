@@ -3354,3 +3354,59 @@ fn schema_mismatch_fixed_then_diff_succeeds() {
     let report = diff(&db_config(&base), &db_config(&other), &default_opts()).unwrap();
     assert_eq!(report.tables[0].summary.modified_count, 1);
 }
+
+#[test]
+fn merge3_fk_insert_order() {
+    // Child table sorts alphabetically BEFORE its parent. One side added a
+    // parent row plus child rows referencing it — a single-pass merge in
+    // discovery order inserts the children first and violates the FK.
+    let schema = "CREATE TABLE z_parent (id INTEGER PRIMARY KEY, name VARCHAR);
+         CREATE TABLE a_child (id INTEGER PRIMARY KEY, parent_id INTEGER, val VARCHAR,
+                               FOREIGN KEY (parent_id) REFERENCES z_parent(id));";
+    let base = format!("{schema}
+         INSERT INTO z_parent VALUES (1, 'p1');
+         INSERT INTO a_child VALUES (10, 1, 'c10');");
+    let ancestor = create_db("m3_fki_anc", &base);
+    let a = create_db("m3_fki_a", &format!("{base}
+         INSERT INTO z_parent VALUES (2, 'p2');
+         INSERT INTO a_child VALUES (20, 2, 'c20');
+         INSERT INTO a_child VALUES (21, 2, 'c21');"));
+    let b = create_db("m3_fki_b", &base);
+    let target = create_db("m3_fki_target", &base);
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert_eq!(result.total_applied, 3);
+
+    let conn = Connection::open(&target).unwrap();
+    let children: u64 = conn.query_row("SELECT COUNT(*) FROM a_child WHERE parent_id = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!(children, 2);
+}
+
+#[test]
+fn merge3_fk_delete_order() {
+    // Parent table sorts alphabetically BEFORE its child. One side deleted
+    // child rows and their parent — a single-pass merge in discovery order
+    // deletes the parent first while children still reference it.
+    let schema = "CREATE TABLE a_parent (id INTEGER PRIMARY KEY, name VARCHAR);
+         CREATE TABLE z_child (id INTEGER PRIMARY KEY, parent_id INTEGER, val VARCHAR,
+                               FOREIGN KEY (parent_id) REFERENCES a_parent(id));";
+    let base = format!("{schema}
+         INSERT INTO a_parent VALUES (1, 'p1');
+         INSERT INTO a_parent VALUES (2, 'p2');
+         INSERT INTO z_child VALUES (10, 1, 'c10');
+         INSERT INTO z_child VALUES (20, 2, 'c20');");
+    let ancestor = create_db("m3_fkd_anc", &base);
+    let a = create_db("m3_fkd_a", &format!("{schema}
+         INSERT INTO a_parent VALUES (1, 'p1');
+         INSERT INTO z_child VALUES (10, 1, 'c10');"));
+    let b = create_db("m3_fkd_b", &base);
+    let target = create_db("m3_fkd_target", &base);
+
+    let result = merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::FailOnConflict).unwrap();
+    assert_eq!(result.total_applied, 2);
+
+    let conn = Connection::open(&target).unwrap();
+    let parents: u64 = conn.query_row("SELECT COUNT(*) FROM a_parent", [], |r| r.get(0)).unwrap();
+    let children: u64 = conn.query_row("SELECT COUNT(*) FROM z_child", [], |r| r.get(0)).unwrap();
+    assert_eq!((parents, children), (1, 1));
+}

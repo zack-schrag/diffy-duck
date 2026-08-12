@@ -3410,3 +3410,84 @@ fn merge3_fk_delete_order() {
     let children: u64 = conn.query_row("SELECT COUNT(*) FROM z_child", [], |r| r.get(0)).unwrap();
     assert_eq!((parents, children), (1, 1));
 }
+
+#[test]
+fn merge3_delete_vs_modify_honors_strategy() {
+    let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);";
+    let base_sql = format!("{schema} INSERT INTO t VALUES (1, 'orig');");
+    // A deleted row 1, B modified it.
+    let mk = |suffix: &str| {
+        (
+            create_db(&format!("m3_dvm_anc_{suffix}"), &base_sql),
+            create_db(&format!("m3_dvm_a_{suffix}"), schema),
+            create_db(
+                &format!("m3_dvm_b_{suffix}"),
+                &format!("{schema} INSERT INTO t VALUES (1, 'b_version');"),
+            ),
+            create_db(&format!("m3_dvm_tgt_{suffix}"), &base_sql),
+        )
+    };
+
+    // AcceptA: A removed it and A wins → row is deleted.
+    let (_anc, a, b, target) = mk("accept_a");
+    merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptA).unwrap();
+    let conn = Connection::open(&target).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0, "AcceptA must honor A's deletion");
+
+    // AcceptB: B modified it and B wins → row survives with B's value.
+    let (_anc, a, b, target) = mk("accept_b");
+    merge3(&db_config(&target), &db_config(&a), &db_config(&b), &Merge3Strategy::AcceptB).unwrap();
+    let conn = Connection::open(&target).unwrap();
+    let val: String = conn.query_row("SELECT val FROM t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "b_version", "AcceptB must keep B's modification, not delete");
+}
+
+fn create_encrypted_db(name: &str, key: &str, sql: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("diffy_duck_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.duckdb"));
+    let _ = std::fs::remove_file(&path);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS enc (ENCRYPTION_KEY '{}');",
+        path.display(),
+        key
+    ))
+    .unwrap();
+    conn.execute_batch(&sql.replace("CREATE TABLE t", "CREATE TABLE enc.t").replace("INSERT INTO t", "INSERT INTO enc.t"))
+        .unwrap();
+    conn.execute_batch("DETACH enc;").unwrap();
+    path
+}
+
+#[test]
+fn diff3_and_merge3_work_on_encrypted_databases() {
+    let key = "test-key-123";
+    let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, val VARCHAR);";
+    let ancestor = create_encrypted_db("enc_anc", key, &format!("{schema} INSERT INTO t VALUES (1, 'orig');"));
+    let a = create_encrypted_db("enc_a", key, &format!("{schema} INSERT INTO t VALUES (1, 'a_ver'); INSERT INTO t VALUES (2, 'a_new');"));
+    let b = create_encrypted_db("enc_b", key, &format!("{schema} INSERT INTO t VALUES (1, 'b_ver');"));
+    let target = create_encrypted_db("enc_tgt", key, &format!("{schema} INSERT INTO t VALUES (1, 'orig');"));
+
+    let cfg = |p: &PathBuf| DatabaseConfig::new(p.to_string_lossy()).with_key(key);
+
+    let report = diff3(&cfg(&ancestor), &cfg(&a), &cfg(&b), &default_opts()).unwrap();
+    assert_eq!(report.summary.total_conflicts, 1, "val on row 1 conflicts");
+    assert_eq!(report.summary.total_non_conflicting, 1, "row 2 added in A only");
+
+    merge3(&cfg(&target), &cfg(&a), &cfg(&b), &Merge3Strategy::AcceptB).unwrap();
+
+    // Read back through an encrypted attach to verify the merged result.
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS enc (ENCRYPTION_KEY '{}');",
+        target.display(),
+        key
+    ))
+    .unwrap();
+    let val: String = conn.query_row("SELECT val FROM enc.t WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM enc.t", [], |r| r.get(0)).unwrap();
+    assert_eq!(val, "b_ver", "conflict resolved to B on encrypted DB");
+    assert_eq!(count, 2, "A's non-conflicting add merged on encrypted DB");
+}

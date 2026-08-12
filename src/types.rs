@@ -183,6 +183,13 @@ pub struct TableMergeResult {
 // Three-way diff/merge types
 // ============================================================
 
+/// One of the two non-ancestor sides of a three-way diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Diff3Side {
+    A,
+    B,
+}
+
 /// Classification of a three-way change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Diff3ChangeOrigin {
@@ -210,6 +217,11 @@ pub enum Diff3RowChange {
         origin: Diff3ChangeOrigin,
         /// When one side removed and the other modified.
         modified_row: Option<Row>,
+        /// Which side removed the row. `Some` on removals (including
+        /// remove-vs-modify conflicts, where the *other* side modified);
+        /// `None` when both sides removed it.
+        #[serde(default)]
+        removed_by: Option<Diff3Side>,
     },
     Modified {
         key: Row,

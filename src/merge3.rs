@@ -341,18 +341,19 @@ fn merge3_table(
             Diff3RowChange::Removed {
                 row,
                 origin,
-                modified_row: _,
+                modified_row,
+                removed_by,
             } => {
+                let where_clause = if let Some(key_cols) = key_cols {
+                    build_key_where(key_cols, row)
+                } else {
+                    build_full_row_where(row)
+                };
+
                 match origin {
                     Diff3ChangeOrigin::OnlyA
                     | Diff3ChangeOrigin::OnlyB
                     | Diff3ChangeOrigin::BothSame => {
-                        // Delete from ancestor
-                        let where_clause = if let Some(key_cols) = key_cols {
-                            build_key_where(key_cols, row)
-                        } else {
-                            build_full_row_where(row)
-                        };
                         let sql =
                             format!("DELETE FROM {ancestor_table} WHERE {where_clause}");
                         conn.execute_batch(&sql)?;
@@ -360,40 +361,43 @@ fn merge3_table(
                     }
                     Diff3ChangeOrigin::Conflict => {
                         conflicts_resolved += 1;
-                        // One side removed, other modified
-                        match strategy {
-                            Merge3Strategy::AcceptA | Merge3Strategy::AcceptB => {
-                                // We need to figure out which side removed and which modified.
-                                // The `row` is the ancestor row. The `modified_row` has the surviving version.
-                                // For now, delete = the remove side wins by default if AcceptA and A removed,
-                                // or keep the modification if the other side wins.
-                                // Since we don't track which side removed vs modified in the enum,
-                                // we handle it by: if strategy says accept the side that removed, delete;
-                                // if strategy says accept the side that modified, update to modified version.
-                                // We'll need context — but the Removed variant is always "some side removed".
-                                // For simplicity: with conflicts, the user chose a strategy.
-                                // AcceptA on a remove conflict: keep A's version. If A removed it, delete.
-                                // But we don't know which side removed — we'll just delete (the remove happened).
-                                // The modified_row contains the alternate (non-remove) version.
-                                // Let's keep it simple: AcceptA = keep whatever A has (if A removed, delete; if A modified, update).
-                                // But we stored this as Removed, so one side definitely removed.
-                                // We don't know which side, so we'll look at the two-way diffs more carefully.
-                                // Actually, we can just: delete the row and if the winning side has a modified version, apply that.
-                                // For now: delete (the remove wins in a conflict scenario if no better info).
-                                // TODO: Could be improved by tracking which side removed.
-                                let where_clause = if let Some(key_cols) = key_cols {
-                                    build_key_where(key_cols, row)
-                                } else {
-                                    build_full_row_where(row)
-                                };
-                                let sql = format!(
-                                    "DELETE FROM {ancestor_table} WHERE {where_clause}"
-                                );
-                                conn.execute_batch(&sql)?;
-                                rows_deleted += 1;
-                            }
-                            Merge3Strategy::FailOnConflict => unreachable!(),
+                        // One side removed, the other modified. The removal
+                        // wins only when the strategy accepts the side that
+                        // removed; otherwise apply the surviving side's
+                        // modified version onto the ancestor row.
+                        let remove_wins = match (strategy, removed_by) {
+                            (Merge3Strategy::AcceptA, Some(Diff3Side::A)) => true,
+                            (Merge3Strategy::AcceptA, Some(Diff3Side::B)) => false,
+                            (Merge3Strategy::AcceptB, Some(Diff3Side::B)) => true,
+                            (Merge3Strategy::AcceptB, Some(Diff3Side::A)) => false,
+                            // Legacy reports without side tracking: preserve
+                            // the old behavior (the removal wins).
+                            (_, None) => true,
+                            (Merge3Strategy::FailOnConflict, _) => unreachable!(),
+                        };
+
+                        if remove_wins {
+                            let sql = format!(
+                                "DELETE FROM {ancestor_table} WHERE {where_clause}"
+                            );
+                            conn.execute_batch(&sql)?;
+                            rows_deleted += 1;
+                        } else if let Some(modified) = modified_row {
+                            let set_parts = modified
+                                .iter()
+                                .map(|(col, val)| {
+                                    format!("{} = {}", quote_ident(col), value_to_sql(val))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let sql = format!(
+                                "UPDATE {ancestor_table} SET {set_parts} WHERE {where_clause}"
+                            );
+                            conn.execute_batch(&sql)?;
+                            rows_updated += 1;
                         }
+                        // No modified_row to apply → leave the ancestor row
+                        // as-is; the winning side's version is unknown.
                     }
                 }
             }

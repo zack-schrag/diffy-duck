@@ -237,7 +237,7 @@ pub fn format_diff3_human(report: &Diff3Report) -> String {
                         out.push_str(&format!("      vs: {}\n", format_row(other)));
                     }
                 }
-                Diff3RowChange::Removed { row, origin, modified_row } => {
+                Diff3RowChange::Removed { row, origin, modified_row, .. } => {
                     out.push_str(&format!("    - [{}] {}\n", origin_label(origin), format_row(row)));
                     if let Some(modified) = modified_row {
                         out.push_str(&format!("      modified version: {}\n", format_row(modified)));

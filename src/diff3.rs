@@ -268,6 +268,7 @@ fn one_side_only_table(side_diff: &TableDiff, is_a: bool) -> TableDiff3 {
             row: row.clone(),
             origin,
             modified_row: None,
+            removed_by: Some(if is_a { Diff3Side::A } else { Diff3Side::B }),
         });
     }
 
@@ -445,6 +446,7 @@ fn correlate_keyed_table(
                     row: (*row).clone(),
                     origin: Diff3ChangeOrigin::OnlyA,
                     modified_row: None,
+                    removed_by: Some(Diff3Side::A),
                 });
             }
             // Removed in B only
@@ -454,6 +456,7 @@ fn correlate_keyed_table(
                     row: (*row).clone(),
                     origin: Diff3ChangeOrigin::OnlyB,
                     modified_row: None,
+                    removed_by: Some(Diff3Side::B),
                 });
             }
             // Removed in both
@@ -463,6 +466,7 @@ fn correlate_keyed_table(
                     row: (*a_row).clone(),
                     origin: Diff3ChangeOrigin::BothSame,
                     modified_row: None,
+                    removed_by: None,
                 });
             }
             // Removed in A, modified in B — conflict
@@ -474,6 +478,7 @@ fn correlate_keyed_table(
                     row: (*row).clone(),
                     origin: Diff3ChangeOrigin::Conflict,
                     modified_row: Some(modified_row),
+                    removed_by: Some(Diff3Side::A),
                 });
             }
             // Modified in A, removed in B — conflict
@@ -484,6 +489,7 @@ fn correlate_keyed_table(
                     row: (*row).clone(),
                     origin: Diff3ChangeOrigin::Conflict,
                     modified_row: Some(modified_row),
+                    removed_by: Some(Diff3Side::B),
                 });
             }
             // Modified in A only
@@ -698,6 +704,7 @@ fn correlate_keyless_table(a_diff: &TableDiff, b_diff: &TableDiff) -> Result<Tab
                 row: row.clone(),
                 origin: Diff3ChangeOrigin::BothSame,
                 modified_row: None,
+                removed_by: None,
             });
         } else {
             summary.removed_a += 1;
@@ -705,6 +712,7 @@ fn correlate_keyless_table(a_diff: &TableDiff, b_diff: &TableDiff) -> Result<Tab
                 row: row.clone(),
                 origin: Diff3ChangeOrigin::OnlyA,
                 modified_row: None,
+                removed_by: Some(Diff3Side::A),
             });
         }
     }
@@ -716,6 +724,7 @@ fn correlate_keyless_table(a_diff: &TableDiff, b_diff: &TableDiff) -> Result<Tab
                 row: row.clone(),
                 origin: Diff3ChangeOrigin::OnlyB,
                 modified_row: None,
+                removed_by: Some(Diff3Side::B),
             });
         }
     }

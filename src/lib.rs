@@ -5,11 +5,13 @@ pub mod error;
 pub mod merge;
 pub mod merge3;
 pub mod output;
+pub mod resolve;
 pub mod schema;
 pub mod types;
 
 pub use connection::DatabaseConfig;
 pub use error::{DiffError, Result};
+pub use resolve::Diff3Conflict;
 pub use types::*;
 
 /// Compute a diff between two DuckDB databases.
@@ -64,15 +66,24 @@ pub fn merge3(
     b: &DatabaseConfig,
     strategy: &Merge3Strategy,
 ) -> Result<Merge3Result> {
+    let report = diff3(ancestor, a, b, &DiffOptions::default())?;
+    merge3_report(ancestor, a, b, &report, strategy)
+}
+
+/// Like [`merge3`], but with a comparison made before by [`diff3`], in which
+/// [`Diff3Report::resolve`] can have decided some of the conflicts. The strategy
+/// is for the ones that are left.
+///
+/// The databases have to be the ones that were compared, unchanged.
+pub fn merge3_report(
+    ancestor: &DatabaseConfig,
+    a: &DatabaseConfig,
+    b: &DatabaseConfig,
+    report: &Diff3Report,
+    strategy: &Merge3Strategy,
+) -> Result<Merge3Result> {
     let tri = connection::TriDatabase::open(ancestor, a, b, false)?;
-    let options = DiffOptions::default();
-    let report = diff3::diff3(&tri, &options)?;
-    // Fill in paths for error messages
-    let mut report = report;
-    report.ancestor_path = ancestor.path.clone();
-    report.a_path = a.path.clone();
-    report.b_path = b.path.clone();
-    merge3::merge3(tri.conn(), &report, strategy)
+    merge3::merge3(tri.conn(), report, strategy)
 }
 
 /// Inspect the schema of a single database.

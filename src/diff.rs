@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use duckdb::Connection;
 
 use crate::connection::DualDatabase;
@@ -113,8 +115,8 @@ fn diff_table(
         });
     } else {
         match key_strategy.key_columns() {
-            Some(key_cols) => diff_with_keys(conn, table_ref, key_cols, &columns, &limit_clause, base_alias, other_alias)?,
-            None => diff_without_keys(conn, table_ref, &columns, &limit_clause, base_alias, other_alias)?,
+            Some(key_cols) => diff_with_keys(conn, table_info, key_cols, &columns, &limit_clause, base_alias, other_alias)?,
+            None => diff_without_keys(conn, table_info, &columns, &limit_clause, base_alias, other_alias)?,
         }
     };
 
@@ -135,15 +137,16 @@ fn diff_table(
 
 fn diff_with_keys(
     conn: &Connection,
-    table_ref: &TableRef,
+    table_info: &TableInfo,
     key_cols: &[String],
     all_cols: &[String],
     limit_clause: &str,
     base_alias: &str,
     other_alias: &str,
 ) -> Result<(Vec<Row>, Vec<Row>, Vec<ModifiedRow>)> {
-    let base_table = table_ref.qualified(base_alias);
-    let other_table = table_ref.qualified(other_alias);
+    let base_table = table_info.table_ref.qualified(base_alias);
+    let other_table = table_info.table_ref.qualified(other_alias);
+    let numbers = number_columns(table_info);
 
     let join_on = key_cols
         .iter()
@@ -170,13 +173,13 @@ fn diff_with_keys(
     let added_sql = format!(
         "SELECT {select_cols_o} FROM {other_table} o LEFT JOIN {base_table} b ON {join_on} WHERE {null_check}{limit_clause}"
     );
-    let added = query_rows(conn, &added_sql, all_cols)?;
+    let added = query_rows(conn, &added_sql, all_cols, &numbers)?;
 
     // Removed rows: in base but not in other
     let removed_sql = format!(
         "SELECT {select_cols_b} FROM {base_table} b LEFT JOIN {other_table} o ON {join_on} WHERE {null_check_other}{limit_clause}"
     );
-    let removed = query_rows(conn, &removed_sql, all_cols)?;
+    let removed = query_rows(conn, &removed_sql, all_cols, &numbers)?;
 
     // Modified rows: same key, different content
     let non_key_cols: Vec<&String> = all_cols.iter().filter(|c| !key_cols.contains(c)).collect();
@@ -215,21 +218,22 @@ fn diff_with_keys(
         select = select_parts.join(", "),
     );
 
-    let modified = query_modified_rows(conn, &modified_sql, key_cols, &non_key_cols)?;
+    let modified = query_modified_rows(conn, &modified_sql, key_cols, &non_key_cols, &numbers)?;
 
     Ok((added, removed, modified))
 }
 
 fn diff_without_keys(
     conn: &Connection,
-    table_ref: &TableRef,
+    table_info: &TableInfo,
     all_cols: &[String],
     limit_clause: &str,
     base_alias: &str,
     other_alias: &str,
 ) -> Result<(Vec<Row>, Vec<Row>, Vec<ModifiedRow>)> {
-    let base_table = table_ref.qualified(base_alias);
-    let other_table = table_ref.qualified(other_alias);
+    let base_table = table_info.table_ref.qualified(base_alias);
+    let other_table = table_info.table_ref.qualified(other_alias);
+    let numbers = number_columns(table_info);
 
     let cast_cols = all_cols
         .iter()
@@ -241,13 +245,13 @@ fn diff_without_keys(
     let added_sql = format!(
         "SELECT {cast_cols} FROM (SELECT * FROM {other_table} EXCEPT SELECT * FROM {base_table}){limit_clause}"
     );
-    let added = query_rows(conn, &added_sql, all_cols)?;
+    let added = query_rows(conn, &added_sql, all_cols, &numbers)?;
 
     // Removed: in base but not in other
     let removed_sql = format!(
         "SELECT {cast_cols} FROM (SELECT * FROM {base_table} EXCEPT SELECT * FROM {other_table}){limit_clause}"
     );
-    let removed = query_rows(conn, &removed_sql, all_cols)?;
+    let removed = query_rows(conn, &removed_sql, all_cols, &numbers)?;
 
     // No modified detection without keys
     Ok((added, removed, Vec::new()))
@@ -360,7 +364,12 @@ fn count_modified(
 }
 
 /// Execute a query and return rows as Vec<Row>.
-fn query_rows(conn: &Connection, sql: &str, columns: &[String]) -> Result<Vec<Row>> {
+fn query_rows(
+    conn: &Connection,
+    sql: &str,
+    columns: &[String],
+    numbers: &HashSet<&str>,
+) -> Result<Vec<Row>> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows_out = Vec::new();
 
@@ -368,7 +377,7 @@ fn query_rows(conn: &Connection, sql: &str, columns: &[String]) -> Result<Vec<Ro
     while let Some(row) = duckdb_rows.next()? {
         let mut map = Row::new();
         for (i, col) in columns.iter().enumerate() {
-            let value = get_value(row, i)?;
+            let value = get_value(row, i, numbers.contains(col.as_str()))?;
             map.insert(col.clone(), value);
         }
         rows_out.push(map);
@@ -383,6 +392,7 @@ fn query_modified_rows(
     sql: &str,
     key_cols: &[String],
     non_key_cols: &[&String],
+    numbers: &HashSet<&str>,
 ) -> Result<Vec<ModifiedRow>> {
     let mut stmt = conn.prepare(sql)?;
     let mut modified = Vec::new();
@@ -391,15 +401,16 @@ fn query_modified_rows(
     while let Some(row) = duckdb_rows.next()? {
         let mut key = Row::new();
         for (i, col) in key_cols.iter().enumerate() {
-            let value = get_value(row, i)?;
+            let value = get_value(row, i, numbers.contains(col.as_str()))?;
             key.insert(col.clone(), value);
         }
 
         let mut changes = Vec::new();
         let offset = key_cols.len();
         for (i, col) in non_key_cols.iter().enumerate() {
-            let base_val = get_value(row, offset + i * 2)?;
-            let other_val = get_value(row, offset + i * 2 + 1)?;
+            let is_number = numbers.contains(col.as_str());
+            let base_val = get_value(row, offset + i * 2, is_number)?;
+            let other_val = get_value(row, offset + i * 2 + 1, is_number)?;
             if base_val != other_val {
                 changes.push(ColumnChange {
                     column: col.to_string(),
@@ -417,17 +428,34 @@ fn query_modified_rows(
     Ok(modified)
 }
 
+/// The columns that hold numbers or booleans. In any other column, what looks like a
+/// number is still text: "0042" isn't 42.
+fn number_columns(table: &TableInfo) -> HashSet<&str> {
+    const TYPES: [&str; 14] = [
+        "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER",
+        "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE", "DECIMAL", "BOOLEAN",
+    ];
+    table
+        .columns
+        .iter()
+        .filter(|c| TYPES.contains(&c.data_type.split('(').next().unwrap_or_default()))
+        .filter(|c| !c.data_type.ends_with(']'))
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
 /// Extract a value from a DuckDB row as a serde_json::Value.
 ///
 /// We cast to VARCHAR in the query for maximum compatibility, but when reading
 /// directly from DuckDB rows, we try String→parse for precision (DECIMAL types
 /// get truncated if read as i64).
-fn get_value(row: &duckdb::Row, idx: usize) -> Result<serde_json::Value> {
+fn get_value(row: &duckdb::Row, idx: usize, is_number: bool) -> Result<serde_json::Value> {
     // Try string first — this handles VARCHAR, DECIMAL, DATE, TIMESTAMP, UUID,
     // and also works for INTEGER/BIGINT without truncation issues.
     if let Ok(v) = row.get::<_, Option<String>>(idx) {
         return Ok(match v {
-            Some(s) => parse_string_value(s),
+            Some(s) if is_number => parse_string_value(s),
+            Some(s) => serde_json::Value::String(s),
             None => serde_json::Value::Null,
         });
     }
@@ -449,7 +477,7 @@ fn get_value(row: &duckdb::Row, idx: usize) -> Result<serde_json::Value> {
     Ok(serde_json::Value::Null)
 }
 
-/// Parse a string value into the most appropriate JSON type.
+/// Parse the text of a number or boolean.
 fn parse_string_value(s: String) -> serde_json::Value {
     // Check for boolean literals
     if s == "true" {
